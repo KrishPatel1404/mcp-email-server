@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Fork rule: block env files, keys and obvious secrets from ever being committed.
+# Enable once per clone: git config core.hooksPath .githooks
+set -euo pipefail
+fail=0
+files=$(git diff --cached --name-only --diff-filter=ACMR)
+for f in $files; do
+  base=$(basename "$f")
+  case "$base" in
+    .env.example) ;;
+    .env|.env.*|*.env|*.pem|*.key|*.p12|*.pfx|credentials.json|*.sqlite3|*.db)
+      echo "BLOCKED: $f looks like a secrets file"; fail=1 ;;
+  esac
+done
+added=$(git diff --cached -U0 --diff-filter=ACMR | grep -E '^\+[^+]' || true)
+patterns='-----BEGIN [A-Z ]*PRIVATE KEY-----|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{20,}|(PASSWORD|SECRET|TOKEN)[A-Z_]*=[^[:space:]$<{"'"'"']{6,}'
+if printf '%s\n' "$added" | grep -Eq -- "$patterns"; then
+  echo "BLOCKED: staged changes contain something that looks like a secret:"
+  printf '%s\n' "$added" | grep -En -- "$patterns" | cut -c1-120
+  fail=1
+fi
+if [ "$fail" -ne 0 ]; then
+  echo "Commit stopped. Remove the secret (keep real values in the CT env file only)."
+  exit 1
+fi

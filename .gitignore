@@ -143,3 +143,18 @@ local/
 config.toml
 .worktrees/
 local-reference/
+
+# ---- Fork rule: secrets never get committed ----
+.env
+.env.*
+*.env
+!.env.example
+secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+*.sqlite3
+*.sqlite3-journal
+*.db
