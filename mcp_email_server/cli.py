@@ -1393,11 +1393,31 @@ def streamable_http(
         max=65535,
         help="HTTP bind port.",
     ),
+    remote_auth: bool = typer.Option(
+        False,
+        "--remote-auth",
+        envvar="MCP_REMOTE_AUTH",
+        help="Fork: require owner OAuth and the OpenAI IP gate (MCP_REMOTE_* settings).",
+    ),
 ) -> None:
     """Run the compatibility Streamable HTTP transport with explicit trust boundaries."""
     _validate_managed_runtime()
     _configure_http_transport(host, port)
+    if remote_auth:
+        _run_remote_auth(host, port)
+        return
     mcp.run(transport="streamable-http")
+
+
+def _run_remote_auth(host: str, port: int) -> None:
+    # Fork-only: see mcp_email_server/remote_auth.
+    import anyio
+
+    from mcp_email_server.remote_auth.server import serve
+    from mcp_email_server.remote_auth.settings import RemoteAuthSettings
+
+    settings = RemoteAuthSettings()  # type: ignore[call-arg]
+    anyio.run(serve, mcp, settings, host, port)
 
 
 @app.command()

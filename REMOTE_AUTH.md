@@ -1,0 +1,65 @@
+# Remote auth for ChatGPT custom MCP (fork only)
+
+`streamable-http --remote-auth` (or `MCP_REMOTE_AUTH=1`) puts two locks in front of the MCP endpoint:
+
+1. **IP gate**: `/mcp` and `/token` only accept OpenAI's connector IPs (from `https://openai.com/chatgpt-connectors.json`, refreshed daily). The login page only accepts private ranges (LAN + Tailscale). Discovery files under `/.well-known/` are public. Every other path returns 404.
+2. **Owner OAuth**: the MCP SDK's built-in OAuth server with one static client and one owner password. PKCE S256, no dynamic client registration, 1 h access tokens, rotating refresh tokens held in memory.
+
+Code: `mcp_email_server/remote_auth/`. Tests: `tests/test_remote_auth.py`.
+
+## Request paths
+
+| Path | Who can reach it | Purpose |
+|---|---|---|
+| `/.well-known/oauth-authorization-server` | anyone | OAuth discovery |
+| `/.well-known/oauth-protected-resource/mcp` | anyone | Resource discovery (linked from the 401) |
+| `/authorize`, `/login` | `MCP_REMOTE_LOGIN_ALLOWED_CIDRS` | Owner signs in once in a browser |
+| `/token` | OpenAI IPs | ChatGPT swaps the code / refresh token |
+| `/mcp` | OpenAI IPs + a valid bearer token | MCP calls |
+| anything else | nobody (404) | |
+
+## Settings
+
+| Variable | Required | Default | Notes |
+|---|---|---|---|
+| `MCP_REMOTE_AUTH` | yes | off | `1` to turn this on |
+| `MCP_REMOTE_PUBLIC_URL` | yes | | `https://<your host>` with no path. Issuer = this, resource = this + `/mcp` |
+| `MCP_REMOTE_OWNER_PASSWORD` | yes | | 16+ chars. The only password the login page accepts |
+| `MCP_REMOTE_CLIENT_ID` | yes | | 8+ chars. Paste into ChatGPT's OAuth settings |
+| `MCP_REMOTE_CLIENT_SECRET` | yes | | 16+ chars. Paste into ChatGPT's OAuth settings |
+| `MCP_REMOTE_CLIENT_AUTH_METHOD` | no | `client_secret_post` | Or `client_secret_basic` if ChatGPT's token call fails with "Client secret is required" |
+| `MCP_REMOTE_REDIRECT_URIS` | yes | | Comma-separated. Copy the exact redirect URL ChatGPT shows on the plugin form |
+| `MCP_REMOTE_TRUSTED_PROXIES` | yes | | Reverse proxy IP(s). `X-Real-IP` is only read from these. A request from any other peer that carries `X-Real-IP` / `X-Forwarded-For` / `Forwarded` is denied |
+| `MCP_REMOTE_LOGIN_ALLOWED_CIDRS` | yes | | Where the login page works. Keep it tight, e.g. your exact LAN `/24` plus `100.64.0.0/10` (Tailscale). Don't use whole RFC 1918 ranges |
+| `MCP_REMOTE_SCOPE` | no | `mail` | |
+| `MCP_REMOTE_ACCESS_TOKEN_TTL` | no | `3600` | seconds |
+| `MCP_REMOTE_REFRESH_TOKEN_TTL` | no | `2592000` | seconds (30 days) |
+| `MCP_REMOTE_LOCKOUT_ATTEMPTS` / `_SECONDS` | no | `5` / `900` | Global lockout for wrong passwords |
+| `MCP_REMOTE_EXTRA_MCP_CIDRS` | no | none | Extra CIDRs for `/mcp` + `/token`. Testing only |
+
+Also set the normal transport settings: `MCP_HOST=0.0.0.0`, `MCP_PORT=9557` and `MCP_ALLOWED_HOSTS=<your host>` (the SDK's Host check).
+
+Generate secrets with `openssl rand -base64 32`. Keep them in a root-only env file on the server, never in git.
+
+## Reverse proxy (Nginx Proxy Manager)
+
+- Forward to the container on port 9557, with websockets support on.
+- NPM sends `X-Real-IP $remote_addr`. Put NPM's IP in `MCP_REMOTE_TRUSTED_PROXIES`.
+- **Required NPM fix:** NPM's global `nginx.conf` enables nginx `realip` for private and CDN (Cloudflare, CloudFront) ranges, reading `X-Real-IP` from the client. So a LAN device or a CDN-routed request can set its own `X-Real-IP` (for example an OpenAI IP or a LAN IP), and NPM passes it on as `$remote_addr`. Turn that off for this host. In the proxy host's **Advanced** tab add `real_ip_header X-Unused-<random string>;`, using a random name only you know, so `$remote_addr` is always the real peer. Test it: from the LAN, `curl -H 'X-Real-IP: <an OpenAI IP>' https://<host>/mcp` must return 403.
+- Only the proxy should be able to reach port 9557. Block it from everything else with a firewall (the app still checks: an unknown peer sending forwarding headers is denied).
+- Don't add an NPM access list. The app does the IP filtering per path.
+
+## ChatGPT setup
+
+1. Plugins -> Add -> Add custom MCP server. Server URL: `https://<your host>/mcp`. Authentication: OAuth.
+2. Copy the redirect URL shown on the form into `MCP_REMOTE_REDIRECT_URIS` and restart.
+3. In advanced OAuth settings, enter the client ID and secret.
+4. Connect. A browser tab opens the login page (only works on LAN / Tailscale). Enter the owner password.
+
+After a container restart, tokens are gone: reconnect in ChatGPT and sign in again.
+
+## Limits
+
+- The wrong-password lockout is global, so anyone inside the login CIDRs can keep the owner locked out (but can't log in). Keep the CIDRs tight.
+- OpenAI's IPs are shared by all ChatGPT users. The gate only proves a call came from ChatGPT, so OAuth is what proves it's you.
+- The SDK doesn't send the RFC 9207 `iss` value in the authorization response, so ChatGPT may show a per-connector `/connector/oauth/<id>` redirect URL. Use whatever it shows.
