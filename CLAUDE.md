@@ -46,6 +46,10 @@ ChatGPT custom MCP only supports OAuth (authorization code + PKCE S256) or no au
 
 Progress tracking lives in Krish's private notes, outside this repo.
 
+## Fork: Yahoo IMAP via OAuth2
+
+Yahoo login uses XOAUTH2 with a refresh token (`mcp_email_server/xoauth2.py`, `MCP_XOAUTH2_*`), not an app password. See `REMOTE_AUTH.md`. Tokens and the client secret are secrets: never in logs, errors, tests or git.
+
 ## Fork security rules (the build must meet all of these)
 
 - **Dynamic client registration off.** There is one static client ID + secret from env, entered in ChatGPT's Advanced OAuth settings. `/register` must not exist.
@@ -63,6 +67,6 @@ Progress tracking lives in Krish's private notes, outside this repo.
 
 - **Never commit secrets:** no env files, keys, db files, real passwords, tokens or app passwords. This includes test fixtures: use obvious fakes. `.gitignore` and `.githooks/pre-commit` enforce it, and GitHub push protection is on. If the hook blocks a commit, remove the secret. Never bypass the hook with `--no-verify`.
 - **No personal details in the repo:** no home IPs, domains, hostnames or account names. The repo is public. Deployment values belong in the server's env file only.
-- **Keep fork code isolated** in new modules, with the smallest possible hook into `cli.py`, so `git fetch upstream && git merge upstream/main` stays easy.
+- **Keep fork code isolated** in new modules (`remote_auth/`, `xoauth2.py`), with the smallest possible hooks (`cli.py` `streamable_http`, `emails/classic.py` `_imap_login`), so `git fetch upstream && git merge upstream/main` stays easy.
 - Upstream's own workflows are disabled on the fork. Only the fork's image-build workflow should run.
 - Ask Krish before pushing, changing repo settings or deploying anything.

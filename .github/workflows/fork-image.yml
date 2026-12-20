@@ -7,6 +7,7 @@ on:
     paths:
       - "mcp_email_server/**"
       - "tests/test_remote_auth.py"
+      - "tests/test_xoauth2.py"
       - "Dockerfile"
       - ".dockerignore"
       - "pyproject.toml"
@@ -42,7 +43,7 @@ jobs:
       - name: Sync
         run: uv sync --frozen
       - name: Test
-        run: uv run pytest tests/test_remote_auth.py tests/test_cli.py -q -p no:cacheprovider
+        run: uv run pytest tests/test_remote_auth.py tests/test_xoauth2.py tests/test_cli.py -q -p no:cacheprovider
 
   image:
     name: Build and push image

@@ -37,6 +37,7 @@ from aiosmtplib.errors import (
 )
 from bs4 import BeautifulSoup
 
+from mcp_email_server import xoauth2  # fork: XOAUTH2 login
 from mcp_email_server.application.limits import (
     APPLICATION_LIMITS,
     metadata_header_budget_bytes,
@@ -1391,16 +1392,32 @@ async def _imap_login(
     real error and back off, and so a one-off auth failure does not cascade
     into a multi-minute lock-out.
     """
+    # Fork: optional XOAUTH2 login (mcp_email_server/xoauth2.py).
+    oauth_token: str | None = None
+    if xoauth2.applies_to(user_name):
+        try:
+            oauth_token = await xoauth2.manager().access_token()
+        except xoauth2.XOAuth2Error as exc:
+            raise ImapAuthenticationError(f"IMAP XOAUTH2 token refresh failed: {exc}") from None
+    logged_in = False
     try:
-        response = await imap.login(user_name, password)
-    except (asyncio.CancelledError, TimeoutError):
-        raise
-    except Exception:
-        raise ImapTransportError("IMAP login failed (TRANSPORT)") from None
-    status = _imap_status(response)
-    if status == "OK":
-        return
-    raise ImapAuthenticationError(f"IMAP login failed ({status})")
+        try:
+            if oauth_token is not None:
+                response = await imap.xoauth2(user_name, oauth_token)  # type: ignore[arg-type]
+            else:
+                response = await imap.login(user_name, password)
+        except (asyncio.CancelledError, TimeoutError):
+            raise
+        except Exception:
+            raise ImapTransportError("IMAP login failed (TRANSPORT)") from None
+        status = _imap_status(response)
+        if status == "OK":
+            logged_in = True
+            return
+        raise ImapAuthenticationError(f"IMAP login failed ({status})")
+    finally:
+        if oauth_token is not None and not logged_in:
+            xoauth2.manager().invalidate()
 
 
 def _smtp_utf8_mail_options(smtp: aiosmtplib.SMTP) -> list[str]:

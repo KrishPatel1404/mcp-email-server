@@ -66,3 +66,29 @@ After a container restart, tokens are gone: reconnect in ChatGPT and sign in aga
 - The wrong-password lockout is global, so anyone inside the login CIDRs can keep the owner locked out (but can't log in). Keep the CIDRs tight.
 - OpenAI's IPs are shared by all ChatGPT users. The gate only proves a call came from ChatGPT, so OAuth is what proves it's you.
 - The SDK doesn't send the RFC 9207 `iss` value in the authorization response, so ChatGPT may show a per-connector `/connector/oauth/<id>` redirect URL. Use whatever it shows.
+
+## Yahoo (or other) IMAP login with OAuth2 instead of a password
+
+Code: `mcp_email_server/xoauth2.py`, hooked into `_imap_login()` in `mcp_email_server/emails/classic.py`. Tests: `tests/test_xoauth2.py`.
+
+When `MCP_XOAUTH2_ENABLED=1`, IMAP logins for `MCP_XOAUTH2_USER` use `AUTHENTICATE XOAUTH2` with an access token from the provider instead of `LOGIN`. Every other account still uses its password.
+
+| Variable | Required | Default | Notes |
+|---|---|---|---|
+| `MCP_XOAUTH2_ENABLED` | yes | off | `1` to turn this on |
+| `MCP_XOAUTH2_USER` | yes | | The IMAP user (email) this applies to. Must equal the account's user name |
+| `MCP_XOAUTH2_CLIENT_ID` | yes | | OAuth app client ID |
+| `MCP_XOAUTH2_CLIENT_SECRET` | usually | | OAuth app client secret. Sent in the form body. Yahoo requires it |
+| `MCP_XOAUTH2_REFRESH_TOKEN` | yes | | First refresh token. A saved rotated token in the state file wins over this |
+| `MCP_XOAUTH2_REDIRECT_URI` | Yahoo: yes | | The redirect URI the app was registered with |
+| `MCP_XOAUTH2_TOKEN_ENDPOINT` | no | Yahoo's `https://api.login.yahoo.com/oauth2/get_token` | https only |
+| `MCP_XOAUTH2_STATE_PATH` | recommended | | Writable file for a rotated refresh token (saved 0600). In Docker, a small volume owned by the container user |
+| `MCP_XOAUTH2_REFRESH_MARGIN_SECONDS` | no | `300` | Refresh this long before expiry |
+
+The account itself still needs `MCP_EMAIL_SERVER_PASSWORD` set to any placeholder (the env account needs a non-empty password). It's never sent when XOAUTH2 applies.
+
+Behaviour: one access token is cached and shared, refreshed under a lock. If IMAP rejects the token, the cache is cleared so the next call gets a new one. Token errors only show the provider's error code (e.g. `invalid_grant`), never tokens or secrets.
+
+If you see `IMAP XOAUTH2 token refresh failed: ... (invalid_grant)`, the refresh token was revoked or expired. Get a new one and update the env (and delete the state file).
+
+Safety details: XOAUTH2 command lines are dropped from `aioimaplib` and `asyncio` logs, and the IMAP wire logger is held at INFO or above, because the token travels base64-encoded and aioimaplib's own masking misses it. After a failed refresh the module waits 2 minutes (15 minutes after `invalid_grant`) before calling the provider again. The state file remembers which env token it came from: setting a new `MCP_XOAUTH2_REFRESH_TOKEN` replaces a saved one. SMTP still logs in with the password, so sending from an XOAUTH2-only account isn't supported.

@@ -1,0 +1,297 @@
+"""Fork: IMAP XOAUTH2 login with a refresh token (mcp_email_server/xoauth2.py)."""
+
+from __future__ import annotations
+
+import json
+import stat
+from pathlib import Path
+from urllib.parse import parse_qs
+
+import anyio
+import pytest
+
+from mcp_email_server import xoauth2
+from mcp_email_server.emails.classic import ImapAuthenticationError, _imap_login
+from mcp_email_server.xoauth2 import TokenManager, XOAuth2Error, XOAuth2Settings
+
+# Obvious fakes only.
+USER = "someone@example.test"
+REFRESH = "fake-refresh-token"
+SECRET = "fake-client-secret"  # noqa: S105
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1_000_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class FakeEndpoint:
+    def __init__(self, responses: list[dict | bytes]) -> None:
+        self.responses = responses
+        self.calls: list[tuple[str, dict[str, list[str]], dict[str, str]]] = []
+
+    def __call__(self, url: str, body: bytes, headers: dict[str, str]) -> bytes:
+        self.calls.append((url, parse_qs(body.decode()), headers))
+        item = self.responses.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item if isinstance(item, bytes) else json.dumps(item).encode()
+
+
+def make(tmp_path: Path | None = None, **overrides: object) -> XOAuth2Settings:
+    values: dict[str, object] = {
+        "enabled": True,
+        "user": USER,
+        "client_id": "fake-client-id",
+        "client_secret": SECRET,
+        "refresh_token": REFRESH,
+        "redirect_uri": "http://127.0.0.1",
+    }
+    if tmp_path is not None:
+        values["state_path"] = str(tmp_path / "state" / "xoauth2.json")
+    values.update(overrides)
+    return XOAuth2Settings(**values)  # type: ignore[arg-type]
+
+
+def test_refresh_request_and_caching() -> None:
+    clock = Clock()
+    endpoint = FakeEndpoint([{"access_token": "a1", "expires_in": 3600}, {"access_token": "a2", "expires_in": 3600}])
+    manager = TokenManager(make(), fetch=endpoint, clock=clock)
+    assert anyio.run(manager.access_token) == "a1"
+    url, form, headers = endpoint.calls[0]
+    assert url == xoauth2.YAHOO_TOKEN_ENDPOINT
+    assert form["grant_type"] == ["refresh_token"]
+    assert form["refresh_token"] == [REFRESH]
+    assert form["client_id"] == ["fake-client-id"]
+    assert form["client_secret"] == [SECRET]
+    assert form["redirect_uri"] == ["http://127.0.0.1"]
+    assert "Authorization" not in headers
+
+    clock.now += 3000  # still more than the 300 s margin left
+    assert anyio.run(manager.access_token) == "a1"
+    assert len(endpoint.calls) == 1
+    clock.now += 400  # inside the margin -> refresh
+    assert anyio.run(manager.access_token) == "a2"
+    assert len(endpoint.calls) == 2
+
+
+def test_no_client_secret_omits_it() -> None:
+    endpoint = FakeEndpoint([{"access_token": "a1"}])
+    manager = TokenManager(make(client_secret=""), fetch=endpoint)
+    anyio.run(manager.access_token)
+    assert "client_secret" not in endpoint.calls[0][1]
+
+
+def test_rotated_refresh_token_is_saved_and_preferred(tmp_path: Path) -> None:
+    endpoint = FakeEndpoint([{"access_token": "a1", "refresh_token": "rotated-1"}])
+    manager = TokenManager(make(tmp_path), fetch=endpoint)
+    anyio.run(manager.access_token)
+    state = tmp_path / "state" / "xoauth2.json"
+    saved = json.loads(state.read_text())
+    assert saved["refresh_token"] == "rotated-1"  # noqa: S105
+    assert REFRESH not in json.dumps(saved)  # only a fingerprint of the env token
+    assert stat.S_IMODE(state.stat().st_mode) == 0o600
+
+    endpoint2 = FakeEndpoint([{"access_token": "a2"}])
+    restarted = TokenManager(make(tmp_path), fetch=endpoint2)
+    anyio.run(restarted.access_token)
+    assert endpoint2.calls[0][1]["refresh_token"] == ["rotated-1"]
+
+
+def test_new_env_token_beats_stale_saved_token(tmp_path: Path) -> None:
+    endpoint = FakeEndpoint([{"access_token": "a1", "refresh_token": "rotated-1"}])
+    anyio.run(TokenManager(make(tmp_path), fetch=endpoint).access_token)
+    endpoint2 = FakeEndpoint([{"access_token": "a2"}])
+    reconsented = TokenManager(make(tmp_path, refresh_token="brand-new-env-token"), fetch=endpoint2)
+    anyio.run(reconsented.access_token)
+    assert endpoint2.calls[0][1]["refresh_token"] == ["brand-new-env-token"]
+
+
+def test_unwritable_state_does_not_break_login(tmp_path: Path) -> None:
+    blocker = tmp_path / "blocker"
+    blocker.write_text("a file where a directory should be")
+    settings = make(state_path=str(blocker / "sub" / "xoauth2.json"))
+    endpoint = FakeEndpoint([{"access_token": "a1", "refresh_token": "rotated-1"}])
+    manager = TokenManager(settings, fetch=endpoint)
+    assert anyio.run(manager.access_token) == "a1"
+
+
+def test_backoff_after_failure_then_recovers() -> None:
+    clock = Clock()
+    endpoint = FakeEndpoint([{"error": "server_error"}, {"access_token": "a1"}])
+    manager = TokenManager(make(), fetch=endpoint, clock=clock)
+    with pytest.raises(XOAuth2Error):
+        anyio.run(manager.access_token)
+    with pytest.raises(XOAuth2Error, match="waiting"):
+        anyio.run(manager.access_token)
+    assert len(endpoint.calls) == 1  # no hammering during backoff
+    clock.now += xoauth2.FAILURE_BACKOFF_SECONDS + 1
+    assert anyio.run(manager.access_token) == "a1"
+
+
+def test_invalid_grant_backs_off_longer() -> None:
+    clock = Clock()
+    manager = TokenManager(make(), fetch=FakeEndpoint([{"error": "invalid_grant"}]), clock=clock)
+    with pytest.raises(XOAuth2Error, match="invalid_grant"):
+        anyio.run(manager.access_token)
+    clock.now += xoauth2.FAILURE_BACKOFF_SECONDS + 1
+    with pytest.raises(XOAuth2Error, match="waiting"):
+        anyio.run(manager.access_token)
+
+
+def test_short_lived_token_is_still_cached() -> None:
+    clock = Clock()
+    endpoint = FakeEndpoint([{"access_token": "a1", "expires_in": 120}])
+    manager = TokenManager(make(), fetch=endpoint, clock=clock)
+    anyio.run(manager.access_token)
+    clock.now += 30
+    assert anyio.run(manager.access_token) == "a1"
+    assert len(endpoint.calls) == 1
+
+
+def test_sasl_lines_are_dropped_from_logs(caplog: pytest.LogCaptureFixture) -> None:
+    import logging
+
+    wire = logging.getLogger("aioimaplib.aioimaplib")
+    assert wire.getEffectiveLevel() >= logging.INFO
+    with caplog.at_level(logging.DEBUG, logger="aioimaplib.aioimaplib"):
+        wire.warning("Sending : b'A001 AUTHENTICATE XOAUTH2 dXNlcj1zZWNyZXQ='")
+        wire.warning("Sending : b'A002 SELECT INBOX'")
+    messages = [r.getMessage() for r in caplog.records]
+    assert not any("XOAUTH2" in m for m in messages)
+    assert any("SELECT" in m for m in messages)
+
+
+def test_invalidate_forces_refresh() -> None:
+    endpoint = FakeEndpoint([{"access_token": "a1"}, {"access_token": "a2"}])
+    manager = TokenManager(make(), fetch=endpoint)
+    assert anyio.run(manager.access_token) == "a1"
+    manager.invalidate()
+    assert anyio.run(manager.access_token) == "a2"
+
+
+@pytest.mark.parametrize(
+    "response",
+    [b"not json", {"error": "invalid_grant"}, {"access_token": ""}, b"x" * (xoauth2.MAX_TOKEN_RESPONSE_BYTES + 1)],
+)
+def test_bad_responses_raise_without_secrets(response: dict | bytes) -> None:
+    manager = TokenManager(make(), fetch=FakeEndpoint([response]))
+    with pytest.raises(XOAuth2Error) as info:
+        anyio.run(manager.access_token)
+    assert REFRESH not in str(info.value)
+    assert SECRET not in str(info.value)
+
+
+def test_transport_error_is_wrapped() -> None:
+    manager = TokenManager(make(), fetch=FakeEndpoint([OSError("boom " + REFRESH)]))
+    with pytest.raises(XOAuth2Error) as info:
+        anyio.run(manager.access_token)
+    assert REFRESH not in str(info.value)
+
+
+def test_requires_client_id_and_refresh_token() -> None:
+    with pytest.raises(XOAuth2Error):
+        TokenManager(make(client_id=""))
+    with pytest.raises(XOAuth2Error):
+        TokenManager(make(refresh_token=""))
+
+
+def test_plain_http_endpoint_refused() -> None:
+    with pytest.raises(XOAuth2Error):
+        xoauth2._post("http://example.test/token", b"", {})
+
+
+def test_settings_errors_hide_secrets() -> None:
+    with pytest.raises(Exception) as info:
+        XOAuth2Settings(refresh_margin_seconds="nope-" + REFRESH)  # type: ignore[arg-type]
+    assert REFRESH not in str(info.value)
+
+
+# ---- _imap_login hook ----------------------------------------------------------
+
+
+class FakeResponse:
+    def __init__(self, result: str) -> None:
+        self.result = result
+        self.lines: list[bytes] = []
+
+
+class FakeImap:
+    def __init__(self, result: str = "OK") -> None:
+        self.result = result
+        self.calls: list[tuple[str, str, str]] = []
+
+    async def login(self, user: str, password: str) -> FakeResponse:
+        self.calls.append(("login", user, password))
+        return FakeResponse(self.result)
+
+    async def xoauth2(self, user: str, token: str) -> FakeResponse:
+        self.calls.append(("xoauth2", user, token))
+        return FakeResponse(self.result)
+
+
+@pytest.fixture
+def oauth_env(monkeypatch: pytest.MonkeyPatch) -> FakeEndpoint:
+    endpoint = FakeEndpoint([{"access_token": "a1"}, {"access_token": "a2"}])
+    xoauth2.reset_for_tests()
+    monkeypatch.setattr(xoauth2, "_settings", make())
+    monkeypatch.setattr(xoauth2, "_manager", TokenManager(make(), fetch=endpoint))
+    yield endpoint
+    xoauth2.reset_for_tests()
+
+
+def test_login_uses_xoauth2_for_configured_user(oauth_env: FakeEndpoint) -> None:
+    imap = FakeImap()
+    anyio.run(_imap_login, imap, USER.upper(), "ignored-password")
+    assert imap.calls == [("xoauth2", USER.upper(), "a1")]
+
+
+def test_login_uses_password_for_other_users(oauth_env: FakeEndpoint) -> None:
+    imap = FakeImap()
+    anyio.run(_imap_login, imap, "other@example.test", "pw")
+    assert imap.calls == [("login", "other@example.test", "pw")]
+    assert oauth_env.calls == []
+
+
+def test_rejected_token_is_invalidated(oauth_env: FakeEndpoint) -> None:
+    with pytest.raises(ImapAuthenticationError):
+        anyio.run(_imap_login, FakeImap("NO"), USER, "x")
+    imap = FakeImap()
+    anyio.run(_imap_login, imap, USER, "x")
+    assert imap.calls == [("xoauth2", USER, "a2")]
+
+
+def test_transport_failure_also_invalidates(oauth_env: FakeEndpoint) -> None:
+    class Broken(FakeImap):
+        async def xoauth2(self, user: str, token: str) -> FakeResponse:
+            raise RuntimeError("continuation not answered")
+
+    from mcp_email_server.emails.classic import ImapTransportError
+
+    with pytest.raises(ImapTransportError):
+        anyio.run(_imap_login, Broken(), USER, "x")
+    imap = FakeImap()
+    anyio.run(_imap_login, imap, USER, "x")
+    assert imap.calls == [("xoauth2", USER, "a2")]
+
+
+def test_token_failure_becomes_auth_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    xoauth2.reset_for_tests()
+    monkeypatch.setattr(xoauth2, "_settings", make())
+    monkeypatch.setattr(xoauth2, "_manager", TokenManager(make(), fetch=FakeEndpoint([{"error": "invalid_grant"}])))
+    imap = FakeImap()
+    with pytest.raises(ImapAuthenticationError):
+        anyio.run(_imap_login, imap, USER, "x")
+    assert imap.calls == []
+    xoauth2.reset_for_tests()
+
+
+def test_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("MCP_XOAUTH2_ENABLED", "MCP_XOAUTH2_USER"):
+        monkeypatch.delenv(name, raising=False)
+    xoauth2.reset_for_tests()
+    assert not xoauth2.applies_to(USER)
+    xoauth2.reset_for_tests()
