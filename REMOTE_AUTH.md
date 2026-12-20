@@ -2,7 +2,7 @@
 
 `streamable-http --remote-auth` (or `MCP_REMOTE_AUTH=1`) puts two locks in front of the MCP endpoint:
 
-1. **IP gate**: `/mcp` and `/token` only accept OpenAI's connector IPs (from `https://openai.com/chatgpt-connectors.json`, refreshed daily). The login page only accepts private ranges (LAN + Tailscale). Discovery files under `/.well-known/` are public. Every other path returns 404.
+1. **IP gate**: `/mcp` and `/token` only accept OpenAI's connector IPs (from `https://openai.com/chatgpt-connectors.json`, refreshed hourly; changes and every denied IP are logged). The login page only accepts private ranges (LAN + Tailscale). Discovery files under `/.well-known/` are public. Every other path returns 404.
 2. **Owner OAuth**: the MCP SDK's built-in OAuth server with one static client and one owner password. PKCE S256, no dynamic client registration, 1 h access tokens, rotating refresh tokens held in memory.
 
 Code: `mcp_email_server/remote_auth/`. Tests: `tests/test_remote_auth.py`.
@@ -34,6 +34,7 @@ Code: `mcp_email_server/remote_auth/`. Tests: `tests/test_remote_auth.py`.
 | `MCP_REMOTE_SCOPE` | no | `mail` | |
 | `MCP_REMOTE_ACCESS_TOKEN_TTL` | no | `3600` | seconds |
 | `MCP_REMOTE_REFRESH_TOKEN_TTL` | no | `2592000` | seconds (30 days) |
+| `MCP_REMOTE_OPENAI_REFRESH_SECONDS` | no | `3600` | How often to re-fetch OpenAI's list (min 300). OpenAI publishes no update schedule and calls the list best effort |
 | `MCP_REMOTE_LOCKOUT_ATTEMPTS` / `_SECONDS` | no | `5` / `900` | Global lockout for wrong passwords |
 | `MCP_REMOTE_EXTRA_MCP_CIDRS` | no | none | Extra CIDRs for `/mcp` + `/token`. Testing only |
 
@@ -59,6 +60,8 @@ Generate secrets with `openssl rand -base64 32`. Keep them in a root-only env fi
 After a container restart, tokens are gone: reconnect in ChatGPT and sign in again.
 
 ## Limits
+
+- If ChatGPT tool calls fail with 403, check the logs for `IP gate denied POST /mcp from <ip>`: OpenAI sometimes calls from IPs before they're in its list. The next hourly refresh usually fixes it.
 
 - The wrong-password lockout is global, so anyone inside the login CIDRs can keep the owner locked out (but can't log in). Keep the CIDRs tight.
 - OpenAI's IPs are shared by all ChatGPT users. The gate only proves a call came from ChatGPT, so OAuth is what proves it's you.

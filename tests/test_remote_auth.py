@@ -521,3 +521,22 @@ def test_range_fetch_refuses_plain_http() -> None:
 
     with pytest.raises(ValueError):
         _fetch("http://openai.com/chatgpt-connectors.json")
+
+
+def test_refresh_tracks_creation_time_and_changes() -> None:
+    first = json.dumps({"creationTime": "t1", "prefixes": [{"ipv4Prefix": "203.0.113.0/24"}]}).encode()
+    second = json.dumps({
+        "creationTime": "t2",
+        "prefixes": [{"ipv4Prefix": "203.0.113.0/24"}, {"ipv4Prefix": "198.18.0.0/24"}],
+    }).encode()
+    responses = [first, second]
+    ranges = OpenAIRanges("https://ranges.test", fetch=lambda _url: responses.pop(0))
+    assert anyio.run(ranges.refresh)
+    assert ranges.creation_time == "t1"
+    assert anyio.run(ranges.refresh)
+    assert ranges.creation_time == "t2"
+    assert len(ranges.networks) == 2
+
+
+def test_default_refresh_is_hourly() -> None:
+    assert make_settings().openai_refresh_seconds == 3600

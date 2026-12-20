@@ -38,7 +38,7 @@ class RemoteAuthSettings(BaseSettings):
     )
     trusted_proxies: str = Field(description="Comma-separated reverse proxy IPs whose X-Real-IP is trusted.")
     openai_ranges_url: str = DEFAULT_OPENAI_RANGES_URL
-    openai_refresh_seconds: int = Field(default=86_400, ge=300)
+    openai_refresh_seconds: int = Field(default=3_600, ge=300)
     openai_retry_seconds: int = Field(default=300, ge=30)
     extra_mcp_cidrs: str = Field(default="", description="Extra CIDRs allowed on /mcp and /token (testing only).")
 

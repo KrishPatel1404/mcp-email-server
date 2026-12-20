@@ -39,6 +39,14 @@ def classify(path: str) -> PathClass:
     return "unknown"
 
 
+def creation_time(payload: bytes) -> str | None:
+    try:
+        value = json.loads(payload).get("creationTime")
+    except (ValueError, AttributeError):
+        return None
+    return value[:64] if isinstance(value, str) else None
+
+
 def parse_openai_ranges(payload: bytes) -> list[IPNetwork]:
     """Parse chatgpt-connectors.json. Raises ValueError on anything suspicious."""
     if len(payload) > MAX_RANGES_BYTES:
@@ -83,6 +91,7 @@ class OpenAIRanges:
         self.url = url
         self._fetch = fetch
         self.networks: list[IPNetwork] = []
+        self.creation_time: str | None = None
 
     async def refresh(self) -> bool:
         try:
@@ -91,8 +100,22 @@ class OpenAIRanges:
         except Exception as exc:
             logger.warning("OpenAI IP range refresh failed, keeping {} known ranges: {}", len(self.networks), exc)
             return False
+        created = creation_time(payload)
+        if not self.networks:
+            logger.info("Loaded {} OpenAI IP ranges (list created {})", len(networks), created)
+        elif created != self.creation_time or set(networks) != set(self.networks):
+            added = len(set(networks) - set(self.networks))
+            removed = len(set(self.networks) - set(networks))
+            logger.warning(
+                "OpenAI IP ranges changed (list created {} -> {}): {} total, {} added, {} removed",
+                self.creation_time,
+                created,
+                len(networks),
+                added,
+                removed,
+            )
         self.networks = networks
-        logger.info("Loaded {} OpenAI IP ranges", len(networks))
+        self.creation_time = created
         return True
 
     async def run_forever(self, refresh_seconds: int, retry_seconds: int) -> None:
