@@ -33,7 +33,7 @@ The AnyCap section in AGENTS.md is for the upstream maintainer. It isn't used he
 
 Use one Yahoo Mail inbox from ChatGPT (web + phone) as a **ChatGPT custom MCP server**:
 
-ChatGPT servers -> public HTTPS domain -> home reverse proxy (Nginx Proxy Manager) -> this server in a Docker container -> Yahoo IMAP (app password).
+ChatGPT servers -> public HTTPS domain -> home reverse proxy (Nginx Proxy Manager) -> this server in a Docker container -> Yahoo IMAP (XOAUTH2 refresh token, since there is no app password).
 
 ChatGPT custom MCP only supports OAuth (authorization code + PKCE S256) or no auth. It can't send API keys or custom headers.
 
@@ -44,7 +44,7 @@ ChatGPT custom MCP only supports OAuth (authorization code + PKCE S256) or no au
 3. **GitHub Actions** builds the image and pushes it to `ghcr.io/krishpatel1404/mcp-email-server`.
 4. Deploy as a Docker container on Krish's home server, behind NPM, then connect it in ChatGPT web.
 
-Progress tracking lives in Krish's private notes, outside this repo.
+All 4 steps are done and live. Progress tracking lives in Krish's private notes (see "Private notes" below).
 
 ## Fork: Yahoo IMAP via OAuth2
 
@@ -56,7 +56,7 @@ Yahoo login uses XOAUTH2 with a refresh token (`mcp_email_server/xoauth2.py`, `M
 - **Redirect URI allowlist:** only the ChatGPT redirect URL shown on the plugin form (`https://chatgpt.com/connector_platform_oauth_redirect` or a `https://chatgpt.com/connector/oauth/<id>` one).
 - **Login page (`/authorize`, `/login`) only from private ranges** (LAN + Tailscale `100.64.0.0/10`), set by env.
 - **Lockout:** about 5 wrong passwords -> 15 min lockout. Compare passwords in constant time.
-- **IP gate on `/mcp` and `/token`:** only OpenAI ranges from `https://openai.com/chatgpt-connectors.json`. Refresh daily. If a refresh fails, keep the last good list and never fail open.
+- **IP gate on `/mcp` and `/token`:** only OpenAI ranges from `https://openai.com/chatgpt-connectors.json`. Refresh hourly (`MCP_REMOTE_OPENAI_REFRESH_SECONDS`, default 3600). If a refresh fails, keep the last good list and never fail open.
 - **Client IP:** trust `X-Real-IP` / `X-Forwarded-For` only when the direct peer is the configured proxy IP. Otherwise use the socket peer.
 - **Tokens:** short access tokens (about 1 h) plus refresh tokens, opaque and random, kept in memory (a restart logs out, which is fine). PKCE S256 required. Check the `resource` / audience.
 - `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server` stay public. ChatGPT needs them, and they hold no secrets.
@@ -70,3 +70,17 @@ Yahoo login uses XOAUTH2 with a refresh token (`mcp_email_server/xoauth2.py`, `M
 - **Keep fork code isolated** in new modules (`remote_auth/`, `xoauth2.py`), with the smallest possible hooks (`cli.py` `streamable_http`, `emails/classic.py` `_imap_login`), so `git fetch upstream && git merge upstream/main` stays easy.
 - Upstream's own workflows are disabled on the fork. Only the fork's image-build workflow should run.
 - Ask Krish before pushing, changing repo settings or deploying anything.
+
+## Private notes (`docs/private/`, gitignored)
+
+Krish's deployment notes live in `docs/private/`. It is listed in `.gitignore` and must never be committed or quoted in tracked files, because it holds personal details (IPs, domains, hostnames). The rest of `docs/` is upstream's mkdocs site and stays tracked.
+
+- `RECAP.md`: short summary of everything built
+- `PROGRESS.md`: decisions, steps, change log with undo, all findings
+- `README.md`: deployment doc (files, env names, commands, re-login, updates, troubleshooting)
+- `REVIEW-2026-12-21.md`: 21 open review findings, with checkboxes
+- `UNDO.md`: full teardown (Yahoo access, ChatGPT, NPM, Cloudflare, CT, repo, GHCR, local files)
+- `research/`: ChatGPT custom MCP and Yahoo OAuth research
+- `homelab-*.md`, `plan.html`: memory notes and the early (outdated) plan
+
+The original copies live in Krish's thinking notes repo (`projects/homelab/yahoo-mcp/`). If you change one, update both.
