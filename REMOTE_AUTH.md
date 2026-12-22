@@ -140,10 +140,10 @@ Off by default. With `MCP_MAIL_ENGINE_ENABLED=1` the server keeps one index of t
 | Variable | Default | Meaning |
 |---|---|---|
 | `MCP_MAIL_ENGINE_ENABLED` | off | Turn it on |
-| `MCP_MAIL_ENGINE_CACHE_PATH` | empty | SQLite file (0600) for headers and attachment names, so a restart is quick. Empty keeps everything in memory. Safe to delete |
+| `MCP_MAIL_ENGINE_CACHE_PATH` | empty | SQLite file (0600) for headers, read/starred/replied flags and attachment names, so a restart is quick. About 1.3 MB per 1,000 emails. Empty keeps everything in memory. Safe to delete |
 | `MCP_MAIL_ENGINE_TIMEZONE` | `UTC` | For dates without an offset, and for dates in results |
 | `MCP_MAIL_ENGINE_SYNC_SECONDS` | 60 | Background check, which also keeps the connections alive |
-| `MCP_MAIL_ENGINE_MAX_MESSAGES` | 5000 | Newest messages indexed per folder |
+| `MCP_MAIL_ENGINE_MAX_MESSAGES` | 0 | Newest messages indexed per folder. 0 = all of them |
 | `MCP_MAIL_ENGINE_WARM_BODIES` | 1000 | Newest messages whose text stays in memory for search and previews |
 | `MCP_MAIL_ENGINE_BODY_CACHE_MB` | 24 | Memory for recently read messages |
 
@@ -153,6 +153,11 @@ Off by default. With `MCP_MAIL_ENGINE_ENABLED=1` the server keeps one index of t
 - **Drafts:** `save_draft` and `draft_reply` appear only when `MCP_EMAIL_SERVER_ALLOWED_MUTATIONS` includes `draft`. Neither can send. Any draft with a recipient also needs `MCP_EMAIL_SERVER_ALLOWED_RECIPIENTS` (`*` for anyone), because an empty list blocks it. That list alone doesn't allow sending, which needs the `send` permission and SMTP settings too. Saving reuses an open connection and is never retried once it has started, so a dropped connection can't save a draft twice. With only `draft` granted, every other write tool stays hidden.
 - **HTTP:** requests are stateless, because ChatGPT opens a new session for every call.
 - **Connections:** two per account, both kept open.
+- **Big mailboxes:** the newest emails work within seconds of connecting. The rest load in the background, newest first: the email list, then text for previews, then attachment names. Everything is saved as it goes, so a restart or dropped connection carries on. Until it's done, ChatGPT is told that older emails may be missing.
+- **More than 10,000 emails in a folder:** Yahoo hides the older ones unless the client turns on `UIDONLY` (RFC 9586). The engine does that on every connection, and refuses to carry on without it, because the short view would make old mail look deleted.
+- **Changes to old mail:** each check looks at the newest 300 emails of a folder. When the server's totals don't add up after that, the whole folder is checked again in the background, at most every 10 minutes.
+- **Checking on it:** `/yahoo/status` shows progress per inbox (home and Tailscale only, no password, addresses partly hidden). The logs have a `Mail load:` line every 15 seconds while it works, and one for every failure with the reason and the next attempt.
+- **Common words:** Yahoo returns at most the newest 1,000 matches for a text search. ChatGPT is told when that happens.
 - **Timing:** look for `tool=` (time per tool call, and how much of it was IMAP) and `http POST /mcp` in the logs.
 
 ## Several inboxes

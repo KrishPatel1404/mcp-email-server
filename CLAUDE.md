@@ -17,7 +17,7 @@ This is Krish's **fork** of `Wh1isper/mcp-email-server` (`origin` = `KrishPatel1
 | E2E (GreenMail container) | `make test-e2e` |
 | Docs build | `make docs-test` |
 | Local container | `make container-check` |
-| Fork tests only (about 1 s) | `uv run pytest tests/test_remote_auth.py tests/test_xoauth2.py tests/test_yahoo_oauth.py tests/test_yahoo_connect.py tests/test_read_only_catalog.py tests/test_mail_engine.py tests/test_multi_account.py -q --no-cov` |
+| Fork tests only (about 1 s) | `uv run pytest tests/test_remote_auth.py tests/test_xoauth2.py tests/test_yahoo_oauth.py tests/test_yahoo_connect.py tests/test_read_only_catalog.py tests/test_mail_engine.py tests/test_mail_loading.py tests/test_multi_account.py -q --no-cov` |
 | Run HTTP server | `uv run mcp-email-server streamable-http --host 127.0.0.1 --port 9557` (endpoint `/mcp`) |
 
 **Hooks:** this clone uses `git config core.hooksPath .githooks` for the fork's secret-blocking hook. `pre-commit install` (part of `make install`) refuses to install while that is set, so run `uv run pre-commit run -a` yourself (or `make check`) before committing.
@@ -45,9 +45,10 @@ The AnyCap section in AGENTS.md is for the upstream maintainer. It isn't used he
 | `remote_auth/logins.py` | Optional file that keeps ChatGPT's logins across restarts, as hashes (`MCP_REMOTE_LOGINS_PATH`) |
 | `yahoo_accounts.py` | Several inboxes (`MCP_YAHOO_MULTI_ACCOUNT`, opt-in): the list of inboxes, and adding them to the runtime settings. `lock_to_inbox` in `remote_auth/server.py` ties each login to one |
 | `remote_auth/yahoo_connect.py` | `/yahoo/connect` page: password, Yahoo link, paste the redirect URL, IMAP check, save |
+| `remote_auth/status_page.py` | `/yahoo/status`: how far each inbox has loaded |
 | `yahoo_oauth.py` | `MCP_YAHOO_*` settings, PKCE, redirect parsing, code exchange, mail-only scope check |
 | `yahoo_tokens.py` | One token file per account (`<token dir>/<account>.json`, 0600) |
-| `mail_engine/` | Warm index and the tools ChatGPT sees (`MCP_MAIL_ENGINE_*`, opt-in). `connection.py` reused connections, `drafts.py` saving drafts, `engine.py` sync and reading, `search.py` filters, `structure.py` MIME parts, `store.py` disk cache, `tools.py` tools |
+| `mail_engine/` | Warm index and the tools ChatGPT sees (`MCP_MAIL_ENGINE_*`, opt-in). `connection.py` reused connections, `drafts.py` saving drafts, `engine.py` sync, background loading and reading, `progress.py` how far loading is, `search.py` filters, `structure.py` MIME parts, `store.py` disk cache, `tools.py` tools |
 | `xoauth2.py` | `MCP_XOAUTH2_*` settings, access token cache and refresh. One manager per inbox |
 
 Hooks into upstream files: `cli.py` (`--remote-auth`), `emails/classic.py` (`_imap_login`) and `config.py` (`_inject_env_account`).
@@ -55,6 +56,8 @@ Hooks into upstream files: `cli.py` (`--remote-auth`), `emails/classic.py` (`_im
 If upstream adds a write tool, add it to `READ_ONLY_HIDDEN_TOOLS`. The current test only checks that listed names exist, not that new write tools are listed.
 
 **Yahoo IMAP facts (measured 2026-12-22):** one round trip is about 0.4 s. `LIST-STATUS` reports every folder's change counter in one. `BODYSTRUCTURE` is slow (about 85 ms per message), so attachment names are cached on disk. `SEARCH HEADER` is refused, which is why the classic `has_attachment` filter fails. `SEARCH TEXT` looks inside PDFs, matches whole words, and silently ignores a word it has no match for.
+
+**Yahoo and big folders (measured 2026-12-22):** without `ENABLE UIDONLY` a folder looks like it has 10,000 emails at most. With it, rows come back as `UIDFETCH`, which aioimaplib drops (`read_uidfetch` in `connection.py` fixes that), and sequence numbers are refused. `(PARTIAL -1:-500)` pages newest first. A plain `SEARCH` silently stops at 1,000. A refused command costs about 4 s. Never fetch more than 500 rows at once: aioimaplib parses recursively and breaks for good near 1,000.
 
 **Why the classic path is slow** (still used when the mail engine is off): every operation in `emails/classic.py` opens its own IMAP connection, and `adapters/reads.py` `get_content` does that once per email. Listing also fetches every date in the mailbox before picking a page. Speed plan: `docs/private/planning/speed.md`.
 
@@ -97,7 +100,7 @@ Tokens and the client secret are secrets: never in logs, errors, tests or git.
 
 - **Dynamic client registration off.** There is one static client ID + secret from env, entered in ChatGPT's Advanced OAuth settings. `/register` must not exist.
 - **Redirect URI allowlist:** only the ChatGPT redirect URL shown on the plugin form (`https://chatgpt.com/connector_platform_oauth_redirect` or a `https://chatgpt.com/connector/oauth/<id>` one).
-- **Login and connect pages (`/authorize`, `/login`, `/yahoo/connect`, `/yahoo/connect/callback`) only from private ranges** (LAN + Tailscale `100.64.0.0/10`), plus the home public IP as a /32 for hairpin traffic. Set by env.
+- **Login, connect and status pages (`/authorize`, `/login`, `/yahoo/connect`, `/yahoo/connect/callback`, `/yahoo/status`) only from private ranges** (LAN + Tailscale `100.64.0.0/10`), plus the home public IP as a /32 for hairpin traffic. Set by env.
 - **Several inboxes:** the inbox comes from the login token only, never from tool arguments. No valid inbox means refused, not a fallback. A new tool must be added to `ENGINE_TOOLS` or it is removed.
 - **Lockout:** about 5 wrong passwords -> 15 min lockout. Compare passwords in constant time. The login and connect pages share one lockout.
 - **IP gate on `/mcp` and `/token`:** only OpenAI ranges from `https://openai.com/chatgpt-connectors.json`. Refresh hourly (`MCP_REMOTE_OPENAI_REFRESH_SECONDS`, default 3600). If a refresh fails, keep the last good list and never fail open.
