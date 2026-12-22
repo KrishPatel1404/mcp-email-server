@@ -456,18 +456,18 @@ def test_a_quiet_connection_does_not_hold_up_a_request(tmp_path: Path, monkeypat
     monkeypatch.setattr(tools, "account_names", lambda: ["yahoo"])
     tools._engines["yahoo"] = engine
     monkeypatch.setattr(engine_module, "CHECK_SECONDS", 2.0)
-    read, quiet = engine._read_folders, [True]
+    read, quiet = engine._list_with_status, [True]
 
-    async def check(imap: Any) -> None:
+    async def check(imap: Any) -> Any:
         if quiet and quiet.pop():
             await asyncio.sleep(60)
-        await read(imap)
+        return await read(imap)
 
     async def work() -> None:
         await load(engine)
         server.add(PLAIN)
         engine._checked -= 60
-        monkeypatch.setattr(engine, "_read_folders", check)
+        monkeypatch.setattr(engine, "_list_with_status", check)
         started = time.perf_counter()
         found = await tools.list_emails_metadata(page_size=5)
         assert time.perf_counter() - started < 1.9
@@ -484,20 +484,52 @@ def test_a_quiet_connection_does_not_hold_up_a_request(tmp_path: Path, monkeypat
 def test_a_slow_check_gets_longer_after_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     engine = engine_for(big(20), tmp_path, warm_bodies=0)
     monkeypatch.setattr(engine_module, "CHECK_SECONDS", 0.1)
-    read = engine._read_folders
+    read = engine._list_with_status
 
-    async def slow(imap: Any) -> None:
+    async def slow(imap: Any) -> Any:
         await asyncio.sleep(0.25)
-        await read(imap)
+        return await read(imap)
 
     async def work() -> None:
-        monkeypatch.setattr(engine, "_read_folders", slow)
+        monkeypatch.setattr(engine, "_list_with_status", slow)
         for _ in range(2):
             with pytest.raises(MailUnavailableError):
                 await engine.refresh(max_age=0)
             engine.progress.fail("slow", 0)
         await engine.refresh(max_age=0)
         assert len(engine.folders["Inbox"].mails) == 20
+
+    run(work)
+
+
+def test_one_refused_folder_check_is_not_for_good(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = big(20)
+    engine = engine_for(server, tmp_path, warm_bodies=0)
+    monkeypatch.setattr(engine_module, "CHECK_SECONDS", 0.1)
+    monkeypatch.setattr(engine_module, "LIST_STATUS_RETRY_SECONDS", 0.2)
+    quick, one_by_one = engine._list_with_status, engine._read_folders
+    refusals, slow = [True], []
+
+    async def hiccup(imap: Any) -> Any:
+        return None if refusals and refusals.pop() else await quick(imap)
+
+    async def read(imap: Any, lines: Any) -> None:
+        if lines is None:
+            slow.append(1)
+            await asyncio.sleep(0.15)  # longer than the quick check may take
+            lines = await quick(imap)
+        await one_by_one(imap, lines)
+
+    async def work() -> None:
+        await engine.refresh()
+        monkeypatch.setattr(engine, "_list_with_status", hiccup)
+        monkeypatch.setattr(engine, "_read_folders", read)
+        server.add(PLAIN)
+        await engine.refresh(max_age=0)  # slow, but it works
+        assert len(engine.folders["Inbox"].mails) == 21
+        await asyncio.sleep(0.25)
+        await engine.refresh(max_age=0)
+        assert len(slow) == 1  # and the quick check is back
 
     run(work)
 

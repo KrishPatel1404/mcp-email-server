@@ -53,6 +53,7 @@ FULL_CHECK_SECONDS = 6 * 3600
 SLICE_SECONDS = 30
 QUICK_REPLY = 6.0
 CHECK_SECONDS = 6.0
+LIST_STATUS_RETRY_SECONDS = 60.0
 T = TypeVar("T")
 SEARCH_LIMIT = 1000
 BODY_CHUNK = 25
@@ -139,7 +140,7 @@ class MailEngine:
         self._wake = asyncio.Event()
         self._raw: OrderedDict[tuple[str, int, int], bytes] = OrderedDict()
         self._raw_bytes = 0
-        self._list_status = True
+        self._list_status_after = 0.0  # when to try the quick folder check again after it was refused
         self.version = 0
         self._threads: tuple[int, dict[tuple[str, int], int]] | None = None
         self._my_latest: tuple[int, dict[int, float]] = (-1, {})
@@ -187,13 +188,18 @@ class MailEngine:
     async def _folder_check(self, imap: Any) -> None:
         # Normally about half a second. A connection that has gone quiet is replaced instead of waited for.
         # After failures it gets longer each time, in case the mail server is slow and a new connection won't help.
-        async with asyncio.timeout(CHECK_SECONDS * (1 + min(self.progress.failures, 6))):
-            await self._read_folders(imap)
+        lines = None
+        if time.monotonic() >= self._list_status_after:
+            async with asyncio.timeout(CHECK_SECONDS * (1 + min(self.progress.failures, 6))):
+                lines = await self._list_with_status(imap)
+            if lines is None:
+                # One refusal can be a hiccup, and asking folder by folder is much slower, so don't give up for good.
+                self._list_status_after = time.monotonic() + LIST_STATUS_RETRY_SECONDS
+                logger.info("Mail engine: the quick folder check was refused, asking folder by folder for now")
+        await self._read_folders(imap, lines)
 
-    async def _read_folders(self, imap: Any) -> None:
-        lines = await self._list_with_status(imap) if self._list_status else None
-        if lines is None:
-            self._list_status = False
+    async def _read_folders(self, imap: Any, lines: list[Any] | None) -> None:
+        if lines is None:  # one round trip per folder, so this has no short time limit
             lines = ok(await imap.list('""', "*"), "listing folders")
         found: dict[str, Folder] = {}
         states: dict[str, dict[str, int]] = {}
