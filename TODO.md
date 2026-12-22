@@ -1,12 +1,14 @@
 # TODO
 
-Updated 2026-12-22. Live and read-only, running code from `a3fe524`. Yahoo is connected through the new page.
+Updated 2026-12-22. Live with reads and drafts, running code from `8f78e1e`. Yahoo sign-in and speed are done.
 
-**Next up:** speed (section 2). The Yahoo sign-in is finished and checked.
+**Next up:** Krish uses it and says what's missing. Final checks and security run once, at the very end.
 
 ## 1. Final verification and security testing
 
-All done 2026-12-22:
+- [ ] Run `docs/private/FINAL-CHECKS.md` (local only) once Krish is happy with the functionality. New checks and security items go in that file, not here
+
+Early checks, done 2026-12-22:
 
 - [x] ChatGPT on the phone: list 5 emails (2026-12-22, took 10 s)
 - [x] `/yahoo/connect` on mobile data with Tailscale off gives 403 (2026-12-22, `/login` and `/mcp` too)
@@ -49,13 +51,6 @@ Parked until Krish says go (2026-12-22).
 - [ ] Per-account XOAUTH2 settings and token manager (token files are already per account)
 - [ ] Profile tool so ChatGPT can label connections
 - [ ] Test that one connection can't reach another account
-
-## 4. Fork upkeep
-
-- [ ] Test that fails if upstream adds a write tool we don't hide
-- [ ] Keep `docs/private/` out of local docs builds (breaks `test_docs.py`)
-- [ ] Independent security review of the connect page (only self-reviewed so far)
-- [ ] Remaining code and server items from the private review (`docs/private/REVIEW-2026-12-21.md`)
 
 ## Done
 

@@ -116,6 +116,7 @@ Tokens and the client secret are secrets: never in logs, errors, tests or git.
 
 Krish's deployment notes live in `docs/private/`. It is listed in `.gitignore` and must never be committed or quoted in tracked files, because it holds personal details (IPs, domains, hostnames). The rest of `docs/` is upstream's mkdocs site and stays tracked.
 
+- `FINAL-CHECKS.md`: every final check and security item, run once at the very end when Krish says so. Add new ones here, don't start them early
 - `RECAP.md`: short summary of everything built
 - `PROGRESS.md`: decisions, steps, change log with undo, all findings
 - `README.md`: deployment doc (files, env names, commands, re-login, updates, troubleshooting)
