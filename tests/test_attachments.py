@@ -252,6 +252,20 @@ def test_a_file_just_found_is_ready_when_asked_for(server: FakeServer, mail: Mai
     run(work)
 
 
+def test_early_fetching_starts_with_the_smallest(server: FakeServer, mail: MailTools) -> None:
+    files = (("scan.pdf", "application/pdf", noise(900_000)), ("photo.jpg", "image/jpeg", noise(9_000)))
+    server.add(build("Sam <sam@example.test>", "Itinerary", files=files))
+
+    async def work() -> None:
+        await mail.list_emails_metadata(query="itinerary")
+        while tasks := [task for task in mail._attachments._tasks if not task.done()]:
+            await asyncio.gather(*tasks)
+
+    run(work)
+    fetches = [command for command in server.commands if "BODY.PEEK[" in command and "<" in command]
+    assert ["[3]" in fetches[0], "[2]" in fetches[1]] == [True, True]
+
+
 def test_a_long_list_fetches_no_files(server: FakeServer, mail: MailTools) -> None:
     for number in range(6):
         server.add(build("Sam <sam@example.test>", f"Trip {number}", files=(("a.pdf", "application/pdf", b"x"),)))

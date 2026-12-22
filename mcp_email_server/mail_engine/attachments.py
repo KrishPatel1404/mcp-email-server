@@ -15,6 +15,7 @@ import re
 import time
 import unicodedata
 from collections import OrderedDict
+from collections.abc import Coroutine
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -202,14 +203,27 @@ class Attachments:
         return CallToolResult(content=blocks, isError=not fitting)
 
     def expect(self, engine: MailEngine, mails: list[Mail]) -> None:
-        """Start on files that will probably be asked for next, so the user doesn't wait for them later."""
+        """Start on files that will probably be asked for next, so the user doesn't wait for them later.
+
+        One at a time and the smallest first, so a file that is really asked for waits behind one round trip at most.
+        """
         if engine.progress.active:
             return
-        files = [(mail, item) for mail in mails for item in mail.files][:EXPECT_FILES]
-        for mail, item in files:
-            part = _part_of(mail, item)
-            if part.decoded_size <= MAX_FILE_BYTES:
-                self._start(engine, mail, part, 0)
+        files = [(mail, _part_of(mail, item)) for mail in mails for item in mail.files]
+        files = sorted((f for f in files if f[1].decoded_size <= MAX_FILE_BYTES), key=lambda f: f[1].size)
+        if files:
+            self._keep(self._fetch_early(engine, files[:EXPECT_FILES]))
+
+    async def _fetch_early(self, engine: MailEngine, files: list[tuple[Mail, Part]]) -> None:
+        for mail, part in files:
+            download = self._start(engine, mail, part, 0)
+            while download.running:
+                await download.progress.wait()
+
+    def _keep(self, work: Coroutine[Any, Any, None]) -> None:
+        task = asyncio.create_task(work)
+        self._tasks.add(task)  # or it could be thrown away half way
+        task.add_done_callback(self._tasks.discard)
 
     @staticmethod
     def _key(engine: MailEngine, mail: Mail, part: Part) -> Key:
@@ -246,9 +260,7 @@ class Attachments:
             self._downloads.popitem(last=False)
         if not download.running and not download.done and len(download.content) <= download.wanted:
             download.running = True
-            task = asyncio.create_task(self._fill(engine, mail, key, download))
-            self._tasks.add(task)  # or it could be thrown away half way
-            task.add_done_callback(self._tasks.discard)
+            self._keep(self._fill(engine, mail, key, download))
         asyncio.get_running_loop().call_later(KEEP_SECONDS + 1, self._forget_old)
         return download
 

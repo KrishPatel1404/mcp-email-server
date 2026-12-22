@@ -92,7 +92,7 @@ Goal: ask about an attachment, download it, or reuse it in a later message ("tur
 - [x] Faster: next pieces fetched ahead, likely files fetched early, several small files in one call
 - [ ] Repeat the timed tests in ChatGPT once the free plan's daily data analysis limit resets
 - [ ] "Give me a download link" for an untouched file: the link did not open. Same day the limit ran out, so test again before changing anything
-- [ ] Decide: send the text of a file too (option 4), so questions still work when the free plan's daily limit is used up
+- [x] With the daily limit used up, ChatGPT still reads small PDFs and photos (tested 2026-12-22), so sending just the text (option 4) isn't needed for those
 - [ ] Same on the phone
 - [ ] Refresh the tools in the other two ChatGPT accounts
 - Not built: sending just the text (option 4), since option 1 works. Files over 26 MB are refused with a clear message
