@@ -19,15 +19,19 @@ Baseline (2026-12-22, run locally, about 250 emails): list 5 = 5.4 s, read 1 = 4
 On the server (2026-12-22, inside the container): first list with no index = 31.6 s, first list after a restart = 6.9 s now that the index is kept, repeat list = about 6 s.
 Target (estimate): about 1 s, 1 s and 2 s.
 
-- [ ] Skip the account step: ChatGPT takes a while to list and choose the account before it gets any mail. Make it 1 account per ChatGPT plugin and auto-select it, so there's no listing or choosing (ties into section 3)
-- [ ] Find out why building the mail index takes about 30 s on the server when a fresh-index list took about 6 s locally
-- [ ] One connection for batch reads (biggest win, smallest change)
-- [ ] One fetch for many emails
-- [ ] Reuse IMAP connections, reconnect when dead
-- [ ] Fast path for "newest N"
-- [ ] Fetch only the headers shown
-- [ ] Add timing logs, measure on the server and from ChatGPT
-- [ ] Compare with the baseline (the local benchmark scripts lost their token file, so run them inside the container)
+Before, from the phone on mobile data (2026-12-22): list 5 = 10 s, unread this week = 11 s, read 5 = 31 s, latest invoice = 32 s, latest PDF = 35 s and failed.
+
+Built as the mail engine (`mail_engine/`, see `REMOTE_AUTH.md`), not deployed yet. In the container, once warm: about 0.4 s for lists, filters, attachments and cached reads, 1 to 2 s for text search.
+
+- [x] Account name is optional with one account
+- [x] Find out why building the index took 30 s: Yahoo works out attachment info slowly, so it's now done in the background and saved
+- [x] Reuse connections, one fetch for many emails, only the headers and parts needed
+- [x] Attachment search by name and type (Yahoo refuses the search the old filter used)
+- [x] Search inside PDFs through Yahoo, conversations, "needs a reply", people only
+- [x] Draft replies (off until `draft` is allowed on the server)
+- [x] Timing logs
+- [ ] Deploy, reconnect ChatGPT and refresh its tools
+- [ ] Same five phone tests again, timed from the server logs
 
 ## 3. Multi-account
 
@@ -42,7 +46,6 @@ One hosted server handles different accounts for different ChatGPT connections.
 
 ## 4. Fork upkeep
 
-- [ ] Run the Yahoo connect, Yahoo OAuth and read-only catalog tests in `fork-image.yml` (they only run locally today)
 - [ ] Test that fails if upstream adds a write tool we don't hide
 - [ ] Keep `docs/private/` out of local docs builds (breaks `test_docs.py`)
 - [ ] Independent security review of the connect page (only self-reviewed so far)

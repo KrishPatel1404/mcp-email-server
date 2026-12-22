@@ -132,3 +132,25 @@ Behaviour: one access token is cached and shared, refreshed under a lock. If IMA
 If you see `IMAP XOAUTH2 token refresh failed: ... (invalid_grant)`, the refresh token was revoked or expired. The read tools return this error to ChatGPT with "reconnect Yahoo at /yahoo/connect", and it's logged as `XOAUTH2 token refresh failed`. Other token errors are logged too, but ChatGPT only sees a generic failure. Reconnect on that page. Without `MCP_YAHOO_ENABLED`, set a new `MCP_XOAUTH2_REFRESH_TOKEN` instead.
 
 Safety details: XOAUTH2 command lines are dropped from `aioimaplib` and `asyncio` logs, and the IMAP wire logger is held at INFO or above, because the token travels base64-encoded and aioimaplib's own masking misses it. After a failed refresh the module waits 2 minutes (15 minutes after `invalid_grant`) before calling the provider again. The state file remembers which env token it came from: setting a new `MCP_XOAUTH2_REFRESH_TOKEN` replaces a saved one. SMTP still logs in with the password, so sending from an XOAUTH2-only account isn't supported.
+
+## Mail engine (fast reads and search)
+
+Off by default. With `MCP_MAIL_ENGINE_ENABLED=1` the server keeps one index of the mailbox in memory and answers from it. Each call first asks the mail server what changed in every folder (one round trip), so results are never older than about 5 seconds.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MCP_MAIL_ENGINE_ENABLED` | off | Turn it on |
+| `MCP_MAIL_ENGINE_CACHE_PATH` | empty | SQLite file (0600) for headers and attachment names, so a restart is quick. Empty keeps everything in memory. Safe to delete |
+| `MCP_MAIL_ENGINE_TIMEZONE` | `UTC` | For dates without an offset, and for dates in results |
+| `MCP_MAIL_ENGINE_SYNC_SECONDS` | 60 | Background check, which also keeps the connections alive |
+| `MCP_MAIL_ENGINE_MAX_MESSAGES` | 5000 | Newest messages indexed per folder |
+| `MCP_MAIL_ENGINE_WARM_BODIES` | 1000 | Newest messages whose text stays in memory for search and previews |
+| `MCP_MAIL_ENGINE_BODY_CACHE_MB` | 24 | Memory for recently read messages |
+
+- **Tools:** `list_emails_metadata`, `get_emails_content` and `list_mailboxes` are replaced, `get_email_thread` is new, and the tag and allowlist tools are hidden. `account_name` is optional when there is one account. Refresh the plugin's tools in ChatGPT after turning it on.
+- **Read-only:** folders are opened with `EXAMINE`, so reading can't change flags. The sender allowlist still applies.
+- **Privacy:** message text is only ever in memory. Logs hold tool names, durations and counts.
+- **Drafts:** `save_draft` and `draft_reply` appear only when `MCP_EMAIL_SERVER_ALLOWED_MUTATIONS` includes `draft`. Neither can send. With only `draft` granted, every other write tool stays hidden.
+- **HTTP:** requests are stateless, because ChatGPT opens a new session for every call.
+- **Connections:** two per account, both kept open.
+- **Timing:** look for `tool=` (time per tool call, and how much of it was IMAP) and `http POST /mcp` in the logs.

@@ -17,7 +17,7 @@ This is Krish's **fork** of `Wh1isper/mcp-email-server` (`origin` = `KrishPatel1
 | E2E (GreenMail container) | `make test-e2e` |
 | Docs build | `make docs-test` |
 | Local container | `make container-check` |
-| Fork tests only (about 1 s) | `uv run pytest tests/test_remote_auth.py tests/test_xoauth2.py tests/test_yahoo_oauth.py tests/test_yahoo_connect.py tests/test_read_only_catalog.py -q --no-cov` |
+| Fork tests only (about 1 s) | `uv run pytest tests/test_remote_auth.py tests/test_xoauth2.py tests/test_yahoo_oauth.py tests/test_yahoo_connect.py tests/test_read_only_catalog.py tests/test_mail_engine.py -q --no-cov` |
 | Run HTTP server | `uv run mcp-email-server streamable-http --host 127.0.0.1 --port 9557` (endpoint `/mcp`) |
 
 **Hooks:** this clone uses `git config core.hooksPath .githooks` for the fork's secret-blocking hook. `pre-commit install` (part of `make install`) refuses to install while that is set, so run `uv run pre-commit run -a` yourself (or `make check`) before committing.
@@ -45,13 +45,16 @@ The AnyCap section in AGENTS.md is for the upstream maintainer. It isn't used he
 | `remote_auth/yahoo_connect.py` | `/yahoo/connect` page: password, Yahoo link, paste the redirect URL, IMAP check, save |
 | `yahoo_oauth.py` | `MCP_YAHOO_*` settings, PKCE, redirect parsing, code exchange, mail-only scope check |
 | `yahoo_tokens.py` | One token file per account (`<token dir>/<account>.json`, 0600) |
+| `mail_engine/` | Warm index and the tools ChatGPT sees (`MCP_MAIL_ENGINE_*`, opt-in). `connection.py` reused connections, `engine.py` sync and reading, `search.py` filters, `structure.py` MIME parts, `store.py` disk cache, `tools.py` tools |
 | `xoauth2.py` | `MCP_XOAUTH2_*` settings, access token cache and refresh. One global manager, so one Yahoo account for now |
 
 Hooks into upstream files: `cli.py` (`--remote-auth`) and `emails/classic.py` (`_imap_login`).
 
 If upstream adds a write tool, add it to `READ_ONLY_HIDDEN_TOOLS`. The current test only checks that listed names exist, not that new write tools are listed.
 
-**Why mail is slow:** every operation in `emails/classic.py` opens its own IMAP connection, and `adapters/reads.py` `get_content` does that once per email. Listing also fetches every date in the mailbox before picking a page. Speed plan: `docs/private/planning/speed.md`.
+**Yahoo IMAP facts (measured 2026-12-22):** one round trip is about 0.4 s. `LIST-STATUS` reports every folder's change counter in one. `BODYSTRUCTURE` is slow (about 85 ms per message), so attachment names are cached on disk. `SEARCH HEADER` is refused, which is why the classic `has_attachment` filter fails. `SEARCH TEXT` looks inside PDFs, matches whole words, and silently ignores a word it has no match for.
+
+**Why the classic path is slow** (still used when the mail engine is off): every operation in `emails/classic.py` opens its own IMAP connection, and `adapters/reads.py` `get_content` does that once per email. Listing also fetches every date in the mailbox before picking a page. Speed plan: `docs/private/planning/speed.md`.
 
 ## Fork goal
 
@@ -74,7 +77,6 @@ The original 4-step plan is done:
 
 Added since: the Yahoo connect page, per-account token files and write tool hiding. Next: speed, then multi-account.
 
-- **CI gap:** `fork-image.yml` only tests `test_remote_auth.py`, `test_xoauth2.py` and `test_cli.py`. The Yahoo connect and read-only catalog tests don't run before an image is pushed, so run the fork tests locally first.
 - **A push to `main` that touches `mcp_email_server/**` builds and pushes `latest`.** Deploying is a separate manual step on the server.
 - **Every container restart logs ChatGPT out** (its tokens are in memory). The Yahoo token and the mail index (`db.sqlite3`) are on disk in `/data` and survive.
 
@@ -100,7 +102,7 @@ Tokens and the client secret are secrets: never in logs, errors, tests or git.
 - **Tokens:** short access tokens (about 1 h) plus refresh tokens, opaque and random, kept in memory (a restart logs out, which is fine). PKCE S256 required. Check the `resource` / audience.
 - `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server` stay public. ChatGPT needs them, and they hold no secrets.
 - The new behaviour is **opt-in via env/flags**, so stdio and default upstream behaviour stay unchanged.
-- Yahoo runs read-only in deployment (`MCP_EMAIL_SERVER_ALLOWED_MUTATIONS=''`). Sending stays off.
+- Yahoo runs with drafts only in deployment (`MCP_EMAIL_SERVER_ALLOWED_MUTATIONS=draft`, Krish's decision 2026-12-22). Sending, deleting, moving and flag changes stay off.
 
 ## Fork working rules
 
