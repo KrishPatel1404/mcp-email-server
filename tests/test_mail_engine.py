@@ -73,6 +73,9 @@ def structure_of(raw: bytes) -> bytes:
         return "NIL" if value is None else '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
 
     def render(part: Any) -> str:
+        if part.get_content_type() == "message/rfc822":
+            size = len(part.get_payload()[0].as_bytes())
+            return f'("message" "rfc822" NIL NIL NIL "7bit" {size} NIL NIL 5 NIL ("attachment" NIL) NIL NIL)'
         if part.is_multipart():
             return (
                 "("
@@ -238,9 +241,12 @@ class FakeImap:
                 line += f" RFC822.SIZE {len(raw)}".encode()
             if "BODYSTRUCTURE" in items:
                 line += b" BODYSTRUCTURE " + structure_of(raw)
-            for section in re.findall(r"BODY\.PEEK\[([^\]]*)\]", items):
+            for section, start, count in re.findall(r"BODY\.PEEK\[([^\]]*)\](?:<(\d+)\.(\d+)>)?", items):
                 content = self._section(raw, section)
-                lines += [line + f" BODY[{section}] {{{len(content)}}}".encode(), bytearray(content)]
+                if count:
+                    content = content[int(start) : int(start) + int(count)]
+                at = f"<{start}>" if count else ""
+                lines += [line + f" BODY[{section}]{at} {{{len(content)}}}".encode(), bytearray(content)]
                 line = b""
             lines.append(line + b")")
         return aioimaplib.Response("OK", lines)
@@ -257,6 +263,8 @@ class FakeImap:
         if part.is_multipart():
             for number in section.split("."):
                 part = part.get_payload()[int(number) - 1]
+        if part.get_content_type() == "message/rfc822":
+            return part.get_payload()[0].as_bytes()
         return part.get_payload().encode()
 
     async def fetch(self, wanted: str, items: str) -> Any:
@@ -826,7 +834,7 @@ def test_catalog(mail: MailTools, drafts: bool) -> None:
         mcp.add_tool(lambda: "old", name=name)
     mail.register(mcp, drafts=drafts)
     listed = {tool.name: tool for tool in asyncio.run(mcp.list_tools())}
-    reads = {"list_emails_metadata", "get_emails_content", "get_email_thread", "list_mailboxes"}
+    reads = {"list_emails_metadata", "get_emails_content", "get_email_thread", "get_attachment", "list_mailboxes"}
     assert set(listed) == reads | ({"save_draft", "draft_reply"} if drafts else set())
     assert all(listed[name].annotations.readOnlyHint for name in reads)
     assert all("account_name" not in tool.inputSchema.get("required", []) for tool in listed.values())

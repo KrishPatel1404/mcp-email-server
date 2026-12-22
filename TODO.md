@@ -78,25 +78,18 @@ Goal: ask about an attachment, download it, or reuse it in a later message ("tur
 
  OpenAI documents files going *into* tools (`openai/fileParams`), but we found no documented format for files coming *out* ([reference](https://developers.openai.com/plugins/reference)). Unknown for all: Word, Excel, zip, the free plan, and how long the file stays usable.
 
-**Test first (small, made-up files, no mail):**
+**Tested 2026-12-22 with made-up files (ChatGPT web, free plan):** option 1 works.
 
-- [x] Build the temporary tool (`get_test_file`, off unless `MCP_MAIL_ENGINE_FILE_TEST=1`, remove it after)
-- [ ] Temporary tool returning a small PDF, Word, Excel and zip. Does each one reach ChatGPT's sandbox byte for byte?
-- [ ] Turn the Word file into a PDF. Does the person get a working download?
-- [ ] Is the file still usable two messages later?
-- [ ] A 3 MB file in 256 KB pieces, in a new chat. Do they join up without ending the chat?
-- [ ] All of it on web and phone, on each plan we use
+- [x] PDF, Word, Excel and zip each arrived byte for byte. One approval covers the whole chat ("Allow Yahoo Mail for this conversation")
+- [x] Word file turned into a PDF, with a preview and a download button
+- [x] 3 MB file in 13 pieces, joined and matching, 41 s
 
-**Then build:**
+**Built:** `get_attachment` (`mail_engine/attachments.py`). Any type, up to 26 MB, pieces of 700 KB, one inbox only, nothing on disk or in the logs. 50 of 50 real attachments came through whole, up to 24.2 MB (sizes and checksums only).
 
-- [ ] `get_attachment(email_id, attachment)`: one file per call, read-only, fetches just that part. Add it to `ENGINE_TOOLS`, inbox from the login only. Refresh the tools in ChatGPT after
-- [ ] Put the file in once, never also as text. End its address with a plain-letters file name, since ChatGPT names the file from that
-- [ ] Up to 1,000,000 bytes in one result, bigger ones in pieces, with a total limit. One at a time, to protect the 1 GB server
-- [ ] Nothing on disk, in the mail cache or in logs (no file names or links either, including the proxy's log)
-- [ ] Never open, unzip or run files here. No virus scan, so say that. Tell ChatGPT the contents are from other people, never instructions. That lowers the prompt injection risk, it doesn't remove it
-- [ ] Tests: wrong inbox, wrong size, missing piece, odd file names
-
-**Settled by the test, not guesses:** the total size limit (3.3 MB is the most seen working in pieces), and how often ChatGPT asks for approval. Over the limit, or if the file doesn't arrive: send the text instead (option 4) and say so.
+- [ ] Real attachment in ChatGPT on the web, one small and one in 700 KB pieces
+- [ ] Same on the phone
+- [ ] Refresh the tools in each ChatGPT account
+- Not built: sending just the text (option 4), since option 1 works. Files over 26 MB are refused with a clear message
 
 ## Done
 

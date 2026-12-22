@@ -159,6 +159,8 @@ Off by default. With `MCP_MAIL_ENGINE_ENABLED=1` the server keeps one index of t
 - **More than 10,000 emails in a folder:** Yahoo hides the older ones unless the client turns on `UIDONLY` (RFC 9586). The engine does that on every connection, and refuses to carry on without it, because the short view would make old mail look deleted.
 - **Changes to old mail:** each check looks at the newest 300 emails of a folder. When the server's totals don't add up after that, the whole folder is checked again in the background, at most every 10 minutes.
 - **Checking on it:** with `MCP_YAHOO_PAGES=1`, `/yahoo/status` shows progress per inbox (home and Tailscale only, no password, addresses partly hidden). The logs have a `Mail load:` line every 15 seconds while it works, and one for every failure with the reason and the next attempt.
+- **Attachments:** `get_attachment` puts the file itself in the tool result (an MCP embedded resource), so ChatGPT can read it, convert it or offer it as a download. ChatGPT asks the user first. Files over 700 KB go in pieces, up to 26 MB in total, and the last piece has a SHA-256 to check against. OpenAI receives every file it asks for.
+- **What it never does with them:** open, unpack, scan or run them, write them to disk, or log their names. Pieces of the last two files stay in memory for up to 3 minutes. There is no virus scan, and the result says so.
 - **Common words:** Yahoo returns at most the newest 1,000 matches for a text search. ChatGPT is told when that happens.
 - **Timing:** look for `tool=` (time per tool call, and how much of it was IMAP) and `http POST /mcp` in the logs.
 

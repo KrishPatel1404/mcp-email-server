@@ -17,7 +17,7 @@ This is Krish's **fork** of `Wh1isper/mcp-email-server` (`origin` = `KrishPatel1
 | E2E (GreenMail container) | `make test-e2e` |
 | Docs build | `make docs-test` |
 | Local container | `make container-check` |
-| Fork tests only (about 1 s) | `uv run pytest tests/test_remote_auth.py tests/test_xoauth2.py tests/test_yahoo_oauth.py tests/test_yahoo_connect.py tests/test_read_only_catalog.py tests/test_mail_engine.py tests/test_mail_loading.py tests/test_multi_account.py -q --no-cov` |
+| Fork tests only (about 1 s) | `uv run pytest tests/test_remote_auth.py tests/test_xoauth2.py tests/test_yahoo_oauth.py tests/test_yahoo_connect.py tests/test_read_only_catalog.py tests/test_mail_engine.py tests/test_mail_loading.py tests/test_attachments.py tests/test_multi_account.py -q --no-cov` |
 | Run HTTP server | `uv run mcp-email-server streamable-http --host 127.0.0.1 --port 9557` (endpoint `/mcp`) |
 
 **Hooks:** this clone uses `git config core.hooksPath .githooks` for the fork's secret-blocking hook. `pre-commit install` (part of `make install`) refuses to install while that is set, so run `uv run pre-commit run -a` yourself (or `make check`) before committing.
@@ -48,7 +48,7 @@ The AnyCap section in AGENTS.md is for the upstream maintainer. It isn't used he
 | `remote_auth/status_page.py` | `/yahoo/status`: how far each inbox has loaded |
 | `yahoo_oauth.py` | `MCP_YAHOO_*` settings, PKCE, redirect parsing, code exchange, mail-only scope check |
 | `yahoo_tokens.py` | One token file per account (`<token dir>/<account>.json`, 0600) |
-| `mail_engine/` | Warm index and the tools ChatGPT sees (`MCP_MAIL_ENGINE_*`, opt-in). `connection.py` reused connections, `drafts.py` saving drafts, `engine.py` sync, background loading and reading, `progress.py` how far loading is, `search.py` filters, `structure.py` MIME parts, `store.py` disk cache, `tools.py` tools |
+| `mail_engine/` | Warm index and the tools ChatGPT sees (`MCP_MAIL_ENGINE_*`, opt-in). `attachments.py` handing files to ChatGPT, `connection.py` reused connections, `drafts.py` saving drafts, `engine.py` sync, background loading and reading, `progress.py` how far loading is, `search.py` filters, `structure.py` MIME parts, `store.py` disk cache, `tools.py` tools |
 | `xoauth2.py` | `MCP_XOAUTH2_*` settings, access token cache and refresh. One manager per inbox |
 
 Hooks into upstream files: `cli.py` (`--remote-auth`), `emails/classic.py` (`_imap_login`) and `config.py` (`_inject_env_account`).
