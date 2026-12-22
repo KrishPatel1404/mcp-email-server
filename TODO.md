@@ -2,16 +2,16 @@
 
 Updated 2026-12-22. Live and read-only, running code from `a3fe524`. Yahoo is connected through the new page.
 
-**Next up:** speed (section 2). Krish does the final checks (section 1) at the end.
+**Next up:** speed (section 2). The Yahoo sign-in is finished and checked.
 
 ## 1. Final verification and security testing
 
-Krish does these by hand:
+All done 2026-12-22:
 
-- [ ] ChatGPT on the phone: list 5 emails
-- [ ] `/yahoo/connect` on mobile data with Tailscale off gives 403
-- [ ] Delete leftover local token files (the benchmark scripts read one and need the new token now)
-- [ ] Reconnect the ChatGPT plugin (the 2026-12-22 deploy logged it out)
+- [x] ChatGPT on the phone: list 5 emails (2026-12-22, took 10 s)
+- [x] `/yahoo/connect` on mobile data with Tailscale off gives 403 (2026-12-22, `/login` and `/mcp` too)
+- [x] Delete leftover local token files (2026-12-22)
+- [x] Reconnect the ChatGPT plugin after the `a3fe524` deploy, list 5 on web (2026-12-22, took 14 s, was 34 s)
 
 ## 2. Speed
 
@@ -27,7 +27,7 @@ Target (estimate): about 1 s, 1 s and 2 s.
 - [ ] Fast path for "newest N"
 - [ ] Fetch only the headers shown
 - [ ] Add timing logs, measure on the server and from ChatGPT
-- [ ] Compare with the baseline
+- [ ] Compare with the baseline (the local benchmark scripts lost their token file, so run them inside the container)
 
 ## 3. Multi-account
 
