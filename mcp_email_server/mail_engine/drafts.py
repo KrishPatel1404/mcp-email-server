@@ -71,7 +71,7 @@ class WarmDraftProvider(ClassicMutationProvider):
             # Needs a session setting that would change how the shared connection behaves.
             return await super().save_to_mailbox(command, account)
         message_id, mailbox = message["Message-Id"] or "saved", command.mailbox
-        connection = self._engine.write_connection
+        connection = await self._engine.spare_connection()
 
         async def work(imap: Any) -> AppendMutationOutcome:
             # This round trip finds a dead connection while it is still safe to reconnect and start again.

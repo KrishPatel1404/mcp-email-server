@@ -7,8 +7,8 @@ import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime
-from email.parser import BytesParser
-from email.policy import default
+from email.errors import HeaderParseError
+from email.header import decode_header, make_header
 from email.utils import getaddresses
 from functools import lru_cache
 from sys import intern
@@ -23,6 +23,9 @@ HEADER_FIELDS = (
 )
 # Only bulk and transactional mail services add these.
 _SERVICE_HEADERS = HEADER_FIELDS.partition("CONTENT-TYPE ")[2].split()
+_FOLD = re.compile(rb"\r?\n(?=[ \t])")
+_NEEDS_QUOTES = re.compile(r'[,;:<>@()"\\\[\]]')
+MAX_HEADER = 100_000  # a few thousand recipients
 _MESSAGE_ID = re.compile(r"<[^<>\s]+>")
 _ROLE_ADDRESS = re.compile(
     r"(?:^|[._+-])(?:no-?_?reply|do-?_?not-?_?reply|notifications?|notify|mailer-daemon|postmaster|alerts?|news|"
@@ -83,6 +86,44 @@ def new_text(text: str) -> str:
     return text
 
 
+def read_headers(raw: bytes) -> dict[str, str]:
+    """Header names and unfolded values, the first of each name.
+
+    The standard library's header parser understands more, but one odd recipient list can keep it busy for 40 seconds,
+    and everything else waits meanwhile.
+    """
+    found: dict[str, str] = {}
+    for line in _FOLD.sub(b" ", raw).splitlines():
+        name, colon, value = line.partition(b":")
+        if not colon:
+            continue
+        value = value[:MAX_HEADER].strip()
+        try:
+            text = value.decode("utf-8")
+        except UnicodeDecodeError:
+            text = value.decode("latin-1")
+        found.setdefault(name.strip().decode("ascii", "replace").lower(), " ".join(text.split()))
+    return found
+
+
+def decoded(value: str) -> str:
+    """``=?utf-8?Q?caf=C3=A9?=`` -> ``café``. Left as it is when that fails."""
+    if "=?" not in value:
+        return value
+    try:
+        return " ".join(str(make_header(decode_header(value))).split())
+    except (LookupError, ValueError, HeaderParseError):
+        return value
+
+
+def _person(name: str, address: str) -> str:
+    if not name:
+        return address
+    if _NEEDS_QUOTES.search(name):
+        name = '"' + name.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return f"{name} <{address}>"
+
+
 @dataclass(frozen=True)
 class Attachment:
     name: str
@@ -134,19 +175,17 @@ class Mail:
 
     @classmethod
     def from_fetch(cls, folder: str, uid: int, received: float, size: int, raw_headers: bytes) -> Mail:
-        parsed = BytesParser(policy=default).parsebytes(raw_headers)
+        found_headers = read_headers(raw_headers)
 
         def get(name: str) -> str:
-            try:
-                return " ".join(str(parsed.get(name) or "").split())
-            except Exception:  # the stdlib header parser raises on some malformed headers
-                return ""
+            return decoded(found_headers.get(name.lower(), ""))
 
         def people(name: str) -> list[str]:
-            pairs = getaddresses([get(name)])
-            return [f"{label} <{address}>" if label else address for label, address in pairs if address]
+            # Split into people first: a decoded name can contain a comma.
+            pairs = getaddresses([found_headers.get(name.lower(), "")])
+            return [_person(decoded(label), address) for label, address in pairs if address]
 
-        sender = get("From")
+        sender = next(iter(people("From")), "") or get("From")
         address = address_of(sender)
         automated = bool(
             get("List-Id")
@@ -166,7 +205,7 @@ class Mail:
             sender=sender,
             to=people("To"),
             cc=people("Cc"),
-            reply_to=get("Reply-To"),
+            reply_to=", ".join(people("Reply-To")),
             subject=get("Subject"),
             message_id=found[0] if found else "",
             parents=list(dict.fromkeys(ids)),

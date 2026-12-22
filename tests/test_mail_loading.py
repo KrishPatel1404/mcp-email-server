@@ -18,9 +18,11 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
+from mcp_email_server.emails.classic import ImapAuthenticationError
 from mcp_email_server.mail_engine import engine as engine_module
 from mcp_email_server.mail_engine.connection import MailRefusedError, MailUnavailableError, read_uidfetch
 from mcp_email_server.mail_engine.engine import MailEngine
+from mcp_email_server.mail_engine.model import Mail, address_of
 from mcp_email_server.mail_engine.progress import Progress
 from mcp_email_server.mail_engine.settings import MailEngineSettings
 from mcp_email_server.mail_engine.structure import fetch_rows
@@ -275,6 +277,18 @@ def test_limit_setting(tmp_path: Path) -> None:
     assert engine.loading_note() is None
 
 
+def test_index_from_an_older_version_is_rebuilt(tmp_path: Path) -> None:
+    server = big(300)
+    run(lambda: _all(engine_for(server, tmp_path, warm_bodies=0)))
+    with closing(sqlite3.connect(tmp_path / "index.sqlite3")) as db, db:
+        db.execute("PRAGMA user_version = 0")
+        db.execute("UPDATE mail SET data = replace(data, 'Weekly', 'Wrong')")
+    again = engine_for(server, tmp_path, warm_bodies=0)
+    run(lambda: _all(again))
+    assert {mail.subject for mail in again.folders["Inbox"].mails.values()} == {"Weekly offers", "Statement"}
+    assert saved(tmp_path) == 300
+
+
 def test_no_disk_is_not_fatal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     server = big(700)
     engine = engine_for(server, tmp_path, warm_bodies=0)
@@ -379,12 +393,34 @@ def test_draft_in_full_mode_is_saved_once(tmp_path: Path) -> None:
 
     async def work() -> None:
         await load(engine)
-        await engine.write_connection.run(lambda imap: imap.append(PLAIN, '"Draft"', "(\\Draft)"))
+        async with engine._back._lock:  # busy loading
+            connection = await engine.spare_connection()
+            assert connection is engine._side
+            await connection.run(lambda imap: imap.append(PLAIN, '"Draft"', "(\\Draft)"))
         await engine.refresh(max_age=0)
 
     run(work)
     assert server.commands.count("APPEND") == 1
     assert len(engine.folders["Draft"].mails) == 1
+
+
+def test_too_many_connections_falls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = big(50)
+    engine = engine_for(server, tmp_path)
+
+    async def refused(*_: object) -> None:
+        raise ImapAuthenticationError("IMAP login failed (NO)")
+
+    async def work() -> None:
+        await load(engine)
+        monkeypatch.setattr("mcp_email_server.mail_engine.connection._imap_login", refused)
+        async with engine._back._lock:
+            assert await engine.spare_connection() is engine._back
+        engine._front.drop()
+        with pytest.raises(MailUnavailableError, match="too many connections"):
+            await engine.refresh(max_age=0)
+
+    run(work)
 
 
 # The real parser, fed the bytes Yahoo sends
@@ -464,3 +500,57 @@ def test_status_page_shows_progress_and_no_addresses() -> None:
 def test_progress_counts() -> None:
     assert Counter([Progress("x").percent, Progress("x", done=5, total=5).percent]) == {0: 1, 99: 1}
     assert re.fullmatch(r"\d+s", "30s")
+
+
+# Headers
+
+
+def headers(raw: str | bytes) -> Mail:
+    return Mail.from_fetch("Inbox", 1, 0.0, 1, raw if isinstance(raw, bytes) else raw.encode())
+
+
+def test_header_forms() -> None:
+    mail = headers(
+        "FROM: =?utf-8?B?Wm/DqyBL?= <zoe@example.test>\r\n"
+        'To: "Doe, Jane" <jane@example.test>,\r\n\t=?utf-8?Q?Smith=2C_Bob?= <bob@example.test>, plain@example.test\r\n'
+        "Reply-To: Desk <desk@example.test>\r\n"
+        "Subject: =?utf-8?Q?caf=C3=A9_?=\r\n =?utf-8?Q?menu?= for\r\n Friday\r\n"
+        "Subject: second one\r\n"
+        "Content-Type: multipart/mixed;\r\n boundary=x\r\n\r\n"
+    )
+    assert mail.sender == "Zoë K <zoe@example.test>"
+    assert mail.to == ['"Doe, Jane" <jane@example.test>', '"Smith, Bob" <bob@example.test>', "plain@example.test"]
+    assert [address_of(value) for value in mail.to] == ["jane@example.test", "bob@example.test", "plain@example.test"]
+    assert mail.reply_to == "Desk <desk@example.test>"
+    assert mail.subject == "café menu for Friday"
+    assert mail.content_type == "multipart/mixed"
+
+
+@pytest.mark.parametrize("raw", [b"", b"\r\n", b"no colon here", b"Subject: =?nope?Q?x?=", b"From: \xff\xfe <"])
+def test_odd_headers_never_fail(raw: bytes) -> None:
+    assert headers(raw).message_id == ""
+
+
+def test_raw_bytes_in_a_header() -> None:
+    assert headers("Subject: naïve\r\n").subject == "naïve"
+    assert headers("Subject: naïve\r\n".encode("latin-1")).subject == "naïve"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        ", ".join(f"Person {n} <p{n}@example.test>" for n in range(3000)),
+        "undisclosed <" * 5000,
+        '"' * 20_000,
+        "(" * 20_000,
+        "a@b," * 20_000,
+        "=?utf-8?Q?x?= " * 5000,
+        "\\" * 50_000,
+        "x" * 1_000_000,
+    ],
+    ids=["many", "open", "quotes", "comments", "commas", "encoded", "slashes", "long"],
+)
+def test_no_header_can_hold_everything_up(value: str) -> None:
+    started = time.perf_counter()
+    headers(f"From: {value}\r\nTo: {value}\r\nCc: {value}\r\nSubject: {value}\r\n")
+    assert time.perf_counter() - started < 1.5

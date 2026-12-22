@@ -16,6 +16,7 @@ from aioimaplib.aioimaplib import SELECTED
 from mcp_email_server.emails.classic import (
     EmailClient,
     ImapAuthenticationError,
+    ImapReconnectRequiredError,
     _discard_metadata_imap,
     _imap_login,
     _quote_mailbox,
@@ -138,7 +139,14 @@ class MailConnection:
         async with asyncio.timeout(self._timeout * 2):
             self._imap = await client._connect_imap(timeout=self._timeout)
             self._folder = None
-            await _imap_login(self._imap, server.user_name, server.password.get_secret_value())
+            try:
+                await _imap_login(self._imap, server.user_name, server.password.get_secret_value())
+            except ImapReconnectRequiredError:
+                raise
+            except ImapAuthenticationError:
+                # Yahoo also answers like this when an account has too many connections open. It passes.
+                self.drop()
+                raise MailUnavailableError("mail server refused the sign-in, maybe too many connections") from None
             await _send_imap_id(self._imap)
             await self._show_everything(self._imap)
 

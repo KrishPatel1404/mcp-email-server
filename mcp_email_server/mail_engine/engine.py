@@ -766,7 +766,7 @@ class MailEngine:
             searches = [["OR"] * (len(grouped) - 1) + grouped]
 
         # The front connection stays in the inbox. Other folders use the second one, so both can search at once.
-        connection = self._front if folder.role == "inbox" else self._spare
+        connection = self._front if folder.role == "inbox" else await self.spare_connection()
 
         async def work(imap: Any) -> set[int]:
             hits: set[int] = set()
@@ -793,15 +793,18 @@ class MailEngine:
         mails = [mail for folder in folders for mail in folder.mails.values()]
         return [mail for mail in mails if sender_allowed(mail.sender, allowed)] if allowed else mails
 
-    @property
-    def write_connection(self) -> MailConnection:
-        """For saving drafts. The front connection stays free for reads."""
-        return self._spare
+    async def spare_connection(self) -> MailConnection:
+        """For drafts and other folders, so the front connection stays free.
 
-    @property
-    def _spare(self) -> MailConnection:
-        """The second connection, or a third while that one is busy loading, so nobody waits behind the loading."""
-        return self._side if self._back.busy else self._back
+        The second connection, or a third while that one is busy loading. Waiting behind the loading is the fallback.
+        """
+        if not self._back.busy:
+            return self._back
+        try:
+            await self._side.run(lambda imap: imap.noop())
+        except MailUnavailableError:
+            return self._back
+        return self._side
 
     def wake(self) -> None:
         """Run the background check now."""
