@@ -12,6 +12,7 @@ on:
       - "tests/test_read_only_catalog.py"
       - "tests/test_mail_engine.py"
       - "tests/test_mail_loading.py"
+      - "tests/test_file_test.py"
       - "tests/test_multi_account.py"
       - "Dockerfile"
       - ".dockerignore"
@@ -48,7 +49,7 @@ jobs:
       - name: Sync
         run: uv sync --frozen
       - name: Test
-        run: uv run pytest tests/test_remote_auth.py tests/test_xoauth2.py tests/test_yahoo_oauth.py tests/test_yahoo_connect.py tests/test_read_only_catalog.py tests/test_mail_engine.py tests/test_mail_loading.py tests/test_multi_account.py tests/test_cli.py -q -p no:cacheprovider
+        run: uv run pytest tests/test_remote_auth.py tests/test_xoauth2.py tests/test_yahoo_oauth.py tests/test_yahoo_connect.py tests/test_read_only_catalog.py tests/test_mail_engine.py tests/test_mail_loading.py tests/test_file_test.py tests/test_multi_account.py tests/test_cli.py -q -p no:cacheprovider
 
   image:
     name: Build and push image

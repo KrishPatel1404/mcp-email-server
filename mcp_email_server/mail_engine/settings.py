@@ -20,6 +20,7 @@ class MailEngineSettings(BaseSettings):
     # Newest messages indexed per folder (0 = all of them), and how many keep their body text in memory for search.
     max_messages: int = Field(default=0, ge=0)
     warm_bodies: int = Field(default=1000, ge=0, le=5000)
+    file_test: bool = False  # temporary, see file_test.py
     body_cache_mb: int = Field(default=24, ge=1, le=512)
 
     @field_validator("timezone")

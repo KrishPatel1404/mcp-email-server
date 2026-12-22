@@ -25,6 +25,7 @@ from mcp_email_server.emails.classic import ClassicEmailHandler, EmailClient
 from mcp_email_server.mail_engine.connection import ImapStats, MailUnavailableError, stats
 from mcp_email_server.mail_engine.drafts import draft_service
 from mcp_email_server.mail_engine.engine import SEARCHABLE_BODY_BYTES, MailEngine
+from mcp_email_server.mail_engine.file_test import get_test_file
 from mcp_email_server.mail_engine.model import Mail, address_of, new_text
 from mcp_email_server.mail_engine.progress import Progress
 from mcp_email_server.mail_engine.search import Order, SearchRequest, search
@@ -434,6 +435,8 @@ class MailTools:
             mcp.add_tool(tool, description=" ".join((tool.__doc__ or "").split()), annotations=_READ)
         for tool in (self.save_draft, self.draft_reply) if drafts else ():
             mcp.add_tool(tool, description=" ".join((tool.__doc__ or "").split()), annotations=_DRAFT)
+        if self.settings.file_test:
+            mcp.add_tool(get_test_file, description=" ".join((get_test_file.__doc__ or "").split()), annotations=_READ)
         mcp._mcp_server.instructions = INSTRUCTIONS
 
     async def run_forever(self) -> None:

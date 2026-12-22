@@ -80,6 +80,7 @@ Goal: ask about an attachment, download it, or reuse it in a later message ("tur
 
 **Test first (small, made-up files, no mail):**
 
+- [x] Build the temporary tool (`get_test_file`, off unless `MCP_MAIL_ENGINE_FILE_TEST=1`, remove it after)
 - [ ] Temporary tool returning a small PDF, Word, Excel and zip. Does each one reach ChatGPT's sandbox byte for byte?
 - [ ] Turn the Word file into a PDF. Does the person get a working download?
 - [ ] Is the file still usable two messages later?

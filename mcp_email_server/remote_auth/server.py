@@ -91,7 +91,8 @@ def lock_to_inbox(mcp: FastMCP, tools: MailTools) -> None:
     """Every login only reaches its own inbox: bind the mail tools to it and drop everything else."""
     tools.bind(connected_inbox)
     catalog = mcp._tool_manager._tools
-    for name in [name for name in catalog if name not in ENGINE_TOOLS]:
+    keep = ENGINE_TOOLS | {"get_test_file"} if tools.settings.file_test else ENGINE_TOOLS
+    for name in [name for name in catalog if name not in keep]:
         mcp.remove_tool(name)
     for tool in catalog.values():
         tool.parameters.get("properties", {}).pop("account_name", None)
