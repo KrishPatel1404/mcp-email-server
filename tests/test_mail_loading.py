@@ -481,6 +481,27 @@ def test_a_quiet_connection_does_not_hold_up_a_request(tmp_path: Path, monkeypat
     run(work)
 
 
+def test_a_slow_check_gets_longer_after_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = engine_for(big(20), tmp_path, warm_bodies=0)
+    monkeypatch.setattr(engine_module, "CHECK_SECONDS", 0.1)
+    read = engine._read_folders
+
+    async def slow(imap: Any) -> None:
+        await asyncio.sleep(0.25)
+        await read(imap)
+
+    async def work() -> None:
+        monkeypatch.setattr(engine, "_read_folders", slow)
+        for _ in range(2):
+            with pytest.raises(MailUnavailableError):
+                await engine.refresh(max_age=0)
+            engine.progress.fail("slow", 0)
+        await engine.refresh(max_age=0)
+        assert len(engine.folders["Inbox"].mails) == 20
+
+    run(work)
+
+
 def test_a_refused_third_connection_is_remembered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     engine = engine_for(big(50), tmp_path)
     tries = 0

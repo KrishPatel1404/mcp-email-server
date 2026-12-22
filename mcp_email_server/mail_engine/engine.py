@@ -186,7 +186,8 @@ class MailEngine:
 
     async def _folder_check(self, imap: Any) -> None:
         # Normally about half a second. A connection that has gone quiet is replaced instead of waited for.
-        async with asyncio.timeout(CHECK_SECONDS):
+        # After failures it gets longer each time, in case the mail server is slow and a new connection won't help.
+        async with asyncio.timeout(CHECK_SECONDS * (1 + min(self.progress.failures, 6))):
             await self._read_folders(imap)
 
     async def _read_folders(self, imap: Any) -> None:
