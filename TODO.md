@@ -34,7 +34,7 @@ Built as the mail engine (`mail_engine/`, see `REMOTE_AUTH.md`), live since 2026
 - [x] Same five phone tests again on mobile data. From send to the server's answer in the logs: 3.1 to 3.7 s each, all correct
 - [x] Vague "find me that email about..." for one from yesterday and one from October: 4.2 to 4.4 s
 - [x] Draft replies work from the phone (needed `MCP_EMAIL_SERVER_ALLOWED_RECIPIENTS=*` on the server)
-- [ ] Saving a draft takes about 7 s, because it still opens new Yahoo connections. Reuse the open one
+- [x] Save drafts over the open Yahoo connection: 7.0 s down to 1.5 s in the server logs (`8f78e1e`)
 - [ ] Newer MCP version: ChatGPT tries 2026-07-28 first and falls back, which costs about 0.2 s per call. Needs an MCP SDK update
 
 ## 3. Multi-account
