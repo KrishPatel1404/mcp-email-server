@@ -2,7 +2,7 @@
 
 Updated 2026-12-22. Live with reads and drafts, running code from `f441668`. Yahoo sign-in and speed are done.
 
-**Next up:** attachments on the phone and in the other two ChatGPT accounts (section 4). Final checks and security run once, at the very end.
+**Next up:** nothing left on attachments (section 4). Final checks and security run once, at the very end.
 
 ## 1. Final verification and security testing
 
@@ -91,10 +91,10 @@ Goal: ask about an attachment, download it, or reuse it in a later message ("tur
 - [x] Real use in ChatGPT on the web: questions answered from a file, Word to PDF, PDF to Word, a photo, several files at once (2026-12-22)
 - [x] Faster: next pieces fetched ahead, likely files fetched early, several small files in one call
 - [ ] Repeat the timed tests in ChatGPT once the free plan's daily data analysis limit resets
-- [ ] "Give me a download link" for an untouched file: the link does not open (2 of 2). Files ChatGPT converts itself do open. Possible fix: tell it to save a copy first. Test once the free plan's limit resets (2026-12-23 after 9:17 PM)
+- Skipped (Krish, 2026-12-22): a download link for an untouched file does not open in ChatGPT. Open the original in Yahoo Mail instead. Possible fix if it's ever wanted: tell ChatGPT to save a copy first
 - [x] With the daily limit used up, ChatGPT still reads small PDFs and photos (tested 2026-12-22), so sending just the text (option 4) isn't needed for those
-- [ ] Same on the phone
-- [ ] Refresh the tools in the other two ChatGPT accounts
+- [x] Same on the phone (done by Krish, 2026-12-22)
+- [x] Tools refreshed in the other two ChatGPT accounts (done by Krish, 2026-12-22)
 - Not built: sending just the text (option 4), since option 1 works. Files over 26 MB are refused with a clear message
 
 ## Done
