@@ -18,7 +18,8 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from mcp_email_server.remote_auth.settings import IPNetwork, RemoteAuthSettings
 
 OPENAI_PATHS = frozenset({"/mcp", "/token", "/revoke"})
-LOGIN_PATHS = frozenset({"/authorize", "/login", "/yahoo/connect", "/yahoo/connect/callback", "/yahoo/status"})
+YAHOO_PATHS = frozenset({"/yahoo/connect", "/yahoo/connect/callback", "/yahoo/status"})
+LOGIN_PATHS = frozenset({"/authorize", "/login"}) | YAHOO_PATHS
 PUBLIC_PREFIX = "/.well-known/"
 MAX_RANGES_BYTES = 2 * 1024 * 1024
 MIN_IPV4_PREFIX = 16
@@ -129,8 +130,11 @@ def _in_any(ip: ipaddress.IPv4Address | ipaddress.IPv6Address, networks: Iterabl
 
 
 class IPGate:
-    def __init__(self, app: ASGIApp, settings: RemoteAuthSettings, ranges: OpenAIRanges) -> None:
+    def __init__(
+        self, app: ASGIApp, settings: RemoteAuthSettings, ranges: OpenAIRanges, *, yahoo_pages: bool = True
+    ) -> None:
         self.app = app
+        self.yahoo_pages = yahoo_pages
         self.ranges = ranges
         self.login_networks = settings.login_networks
         self.extra_mcp_networks = settings.extra_mcp_networks
@@ -159,8 +163,13 @@ class IPGate:
         except (ValueError, UnicodeDecodeError):
             return None
 
+    def classify(self, path: str) -> PathClass:
+        """Pages that are turned off look like any other unknown path, from everywhere."""
+        off = not self.yahoo_pages and path.rstrip("/") in YAHOO_PATHS
+        return "unknown" if off else classify(path)
+
     def allowed(self, path: str, ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None) -> bool:
-        kind = classify(path)
+        kind = self.classify(path)
         if kind == "public":
             return True
         if ip is None:
@@ -180,7 +189,7 @@ class IPGate:
         if self.allowed(path, ip):
             await self.app(scope, receive, send)
             return
-        status = 404 if classify(path) == "unknown" else 403
+        status = 404 if self.classify(path) == "unknown" else 403
         logger.info("IP gate denied {} {} from {}", scope.get("method", ""), path, ip)
         await _deny(send, status, scope["type"])
 

@@ -142,7 +142,7 @@ class Harness:
         mcp.custom_route(CALLBACK_PATH, methods=["POST"])(self.connect.callback)
         ranges = OpenAIRanges("https://ranges.test", fetch=lambda _url: RANGES)
         anyio.run(ranges.refresh)
-        self.app = IPGate(mcp.streamable_http_app(), self.settings, ranges)
+        self.app = IPGate(mcp.streamable_http_app(), self.settings, ranges, yahoo_pages=True)
 
     def client(self, ip: str = LAN_IP) -> TestClient:
         return TestClient(

@@ -518,7 +518,7 @@ class MailEngine:
                 raise
             except ImapReconnectRequiredError as exc:
                 delay = 300.0
-                self.progress.fail("Yahoo needs to be reconnected at /yahoo/connect", delay)
+                self.progress.fail("Yahoo needs to be reconnected at /yahoo/connect (needs MCP_YAHOO_PAGES=1)", delay)
                 logger.warning("Mail engine: {}", exc)
             except Exception as exc:
                 # Failures in a row count from zero again as soon as anything succeeds.

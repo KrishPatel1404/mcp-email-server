@@ -42,6 +42,7 @@ class YahooConnectSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="MCP_YAHOO_", extra="ignore", hide_input_in_errors=True)
 
     enabled: bool = False
+    pages: bool = False  # /yahoo/connect and /yahoo/status, only needed while adding or reconnecting an inbox
     multi_account: bool = False
     client_id: str = ""
     redirect_uri: str = "http://127.0.0.1"

@@ -135,7 +135,7 @@ def configure_yahoo(
     on_connected: Callable[[], None] | None = None,
 ) -> YahooConnect | None:
     """Register the Yahoo connect routes when enabled."""
-    if not yahoo_settings.enabled:
+    if not yahoo_settings.enabled or not yahoo_settings.pages:
         return None
     connect = YahooConnect(settings, provider, yahoo_settings, on_connected=on_connected)
     mcp.custom_route(CONNECT_PATH, methods=["GET"])(connect.page)
@@ -155,7 +155,8 @@ def build_app(
     provider = configure_auth(mcp, settings)
     if yahoo_settings is not None:
         configure_yahoo(mcp, settings, provider, yahoo_settings, on_connected)
-    return IPGate(mcp.streamable_http_app(), settings, ranges)
+    pages = yahoo_settings is not None and yahoo_settings.pages
+    return IPGate(mcp.streamable_http_app(), settings, ranges, yahoo_pages=pages)
 
 
 class RequestTimer:
@@ -215,11 +216,12 @@ async def serve(mcp: FastMCP, settings: RemoteAuthSettings, host: str, port: int
         if mail_tools is None:
             raise ValueError("MCP_YAHOO_MULTI_ACCOUNT needs MCP_MAIL_ENGINE_ENABLED=1")
         lock_to_inbox(mcp, mail_tools)
-    if mail_tools is not None:
+    yahoo_settings = YahooConnectSettings()
+    if mail_tools is not None and yahoo_settings.pages:
         mcp.custom_route(STATUS_PATH, methods=["GET"])(StatusPage(mail_tools).page)
     ranges = OpenAIRanges(settings.openai_ranges_url)
     on_connected = mail_tools.accounts_changed if mail_tools else None
-    app = build_app(mcp, settings, ranges, YahooConnectSettings(), on_connected)
+    app = build_app(mcp, settings, ranges, yahoo_settings, on_connected)
     config = uvicorn.Config(
         RequestTimer(app) if mail_tools else app,
         host=host,

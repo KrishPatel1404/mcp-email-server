@@ -89,7 +89,7 @@ Added since: the Yahoo connect page, per-account token files and write tool hidi
 
 Yahoo login uses XOAUTH2 with a refresh token, not an app password. See `REMOTE_AUTH.md`.
 
-- Connect or reconnect at `/yahoo/connect`. No restart needed.
+- Connect or reconnect at `/yahoo/connect`. It and `/yahoo/status` are off (404) unless `MCP_YAHOO_PAGES=1`. Turn it on, restart, connect, then turn it off again.
 - With `MCP_YAHOO_ENABLED=1`, the token file wins. `MCP_XOAUTH2_REFRESH_TOKEN` only seeds a first start.
 - `MCP_XOAUTH2_ENABLED` and `MCP_XOAUTH2_USER` still decide which login uses XOAUTH2.
 - Only mail scopes are allowed. Yahoo has no read-only mail scope we can get, so read-only is enforced by this server alone.

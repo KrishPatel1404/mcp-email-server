@@ -419,3 +419,22 @@ def test_background_starts_for_new_inboxes(site: Site, monkeypatch: pytest.Monke
 
     asyncio.run(work())
     assert started == ["yahoo", BEN_ID]
+
+
+@pytest.mark.parametrize("pages", [False, True])
+def test_yahoo_pages_are_off_unless_asked_for(site: Any, monkeypatch: pytest.MonkeyPatch, pages: bool) -> None:
+    if pages:
+        monkeypatch.setenv("MCP_YAHOO_PAGES", "1")
+    else:
+        monkeypatch.delenv("MCP_YAHOO_PAGES", raising=False)
+    http = site.start()
+    for address, connect in ((auth.LAN_IP, 200 if pages else 404), ("8.8.8.8", 403 if pages else 404)):
+        where = {"X-Real-IP": address}
+        assert http.get("/yahoo/connect", headers=where).status_code == connect
+        assert http.get("/yahoo/connect/", headers=where).status_code != 200
+        assert http.post("/yahoo/connect", headers=where, data={}).status_code != 200
+        if not pages:
+            assert http.post("/yahoo/connect/callback", headers=where, data={}).status_code == 404
+            assert http.get("/yahoo/status", headers=where).status_code == 404
+    # Signing in from ChatGPT still needs the login page.
+    assert http.get("/login", headers=auth.via(auth.LAN_IP)).status_code != 404

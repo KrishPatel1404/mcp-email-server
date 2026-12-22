@@ -33,7 +33,7 @@ YAHOO_TOKEN_ENDPOINT = "https://api.login.yahoo.com/oauth2/get_token"  # noqa: S
 MAX_TOKEN_RESPONSE_BYTES = 64 * 1024
 FAILURE_BACKOFF_SECONDS = 120
 INVALID_GRANT_BACKOFF_SECONDS = 900
-RECONNECT_HINT = "reconnect Yahoo at /yahoo/connect"
+RECONNECT_HINT = "reconnect Yahoo at /yahoo/connect (needs MCP_YAHOO_PAGES=1)"
 
 
 class _DropSaslLines(logging.Filter):

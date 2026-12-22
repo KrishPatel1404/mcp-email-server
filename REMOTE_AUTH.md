@@ -14,7 +14,8 @@ Code: `mcp_email_server/remote_auth/`. Tests: `tests/test_remote_auth.py`.
 | `/.well-known/oauth-authorization-server` | anyone | OAuth discovery |
 | `/.well-known/oauth-protected-resource/mcp` | anyone | Resource discovery (linked from the 401) |
 | `/authorize`, `/login` | `MCP_REMOTE_LOGIN_ALLOWED_CIDRS` | Owner signs in once in a browser |
-| `/yahoo/connect`, `/yahoo/connect/callback` | `MCP_REMOTE_LOGIN_ALLOWED_CIDRS` | Connect or reconnect the Yahoo mailbox (owner password, then paste the Yahoo redirect URL) |
+| `/yahoo/connect`, `/yahoo/connect/callback` | `MCP_REMOTE_LOGIN_ALLOWED_CIDRS` | Connect or reconnect the Yahoo mailbox (owner password, then paste the Yahoo redirect URL). 404 unless `MCP_YAHOO_PAGES=1` |
+| `/yahoo/status` | `MCP_REMOTE_LOGIN_ALLOWED_CIDRS` | How far each inbox has loaded. 404 unless `MCP_YAHOO_PAGES=1` |
 | `/token` | OpenAI IPs | ChatGPT swaps the code / refresh token |
 | `/mcp` | OpenAI IPs + a valid bearer token | MCP calls |
 | anything else | nobody (404) | |
@@ -23,7 +24,7 @@ The login page's CSP `form-action` allows itself plus the origin of the validate
 
 ## Yahoo connect page
 
-With `MCP_YAHOO_ENABLED=1`, open `https://<your host>/yahoo/connect` from LAN or Tailscale:
+With `MCP_YAHOO_ENABLED=1` and `MCP_YAHOO_PAGES=1` (restart after changing it), open `https://<your host>/yahoo/connect` from LAN or Tailscale:
 
 1. Enter the owner password (same password and lockout as `/login`).
 2. Open the Yahoo sign-in link, approve access.
@@ -38,7 +39,8 @@ Only the Yahoo mail scope is requested (`MCP_YAHOO_SCOPE`, default `mail-w`; `ma
 
 | Variable | Required | Default | Notes |
 |---|---|---|---|
-| `MCP_YAHOO_ENABLED` | to use the page | off | `1` turns on the connect page and the token file store |
+| `MCP_YAHOO_ENABLED` | to use the page | off | `1` turns on the token file store |
+| `MCP_YAHOO_PAGES` | no | off | `1` turns on `/yahoo/connect` and `/yahoo/status`. Only needed while adding or reconnecting an inbox, so leave it off otherwise. While off they return 404 to everyone |
 | `MCP_YAHOO_CLIENT_ID` | yes | | Yahoo OAuth client ID |
 | `MCP_YAHOO_REDIRECT_URI` | no | `http://127.0.0.1` | Must be accepted by Yahoo for that client |
 | `MCP_YAHOO_SCOPE` | no | `mail-w` | Only `mail-w` / `mail-r` accepted |
@@ -156,7 +158,7 @@ Off by default. With `MCP_MAIL_ENGINE_ENABLED=1` the server keeps one index of t
 - **Big mailboxes:** the newest emails work within seconds of connecting. The rest load in the background, newest first: the email list, then text for previews, then attachment names. Everything is saved as it goes, so a restart or dropped connection carries on. Until it's done, ChatGPT is told that older emails may be missing.
 - **More than 10,000 emails in a folder:** Yahoo hides the older ones unless the client turns on `UIDONLY` (RFC 9586). The engine does that on every connection, and refuses to carry on without it, because the short view would make old mail look deleted.
 - **Changes to old mail:** each check looks at the newest 300 emails of a folder. When the server's totals don't add up after that, the whole folder is checked again in the background, at most every 10 minutes.
-- **Checking on it:** `/yahoo/status` shows progress per inbox (home and Tailscale only, no password, addresses partly hidden). The logs have a `Mail load:` line every 15 seconds while it works, and one for every failure with the reason and the next attempt.
+- **Checking on it:** with `MCP_YAHOO_PAGES=1`, `/yahoo/status` shows progress per inbox (home and Tailscale only, no password, addresses partly hidden). The logs have a `Mail load:` line every 15 seconds while it works, and one for every failure with the reason and the next attempt.
 - **Common words:** Yahoo returns at most the newest 1,000 matches for a text search. ChatGPT is told when that happens.
 - **Timing:** look for `tool=` (time per tool call, and how much of it was IMAP) and `http POST /mcp` in the logs.
 
@@ -164,7 +166,7 @@ Off by default. With `MCP_MAIL_ENGINE_ENABLED=1` the server keeps one index of t
 
 Off by default. With `MCP_YAHOO_MULTI_ACCOUNT=1` one server holds several Yahoo inboxes, and every ChatGPT login belongs to exactly one of them. Needs `MCP_YAHOO_ENABLED=1` and `MCP_MAIL_ENGINE_ENABLED=1`, otherwise the server refuses to start.
 
-1. **Connect each inbox** at `/yahoo/connect`: type the address, enter the owner password, approve it at Yahoo while signed in as that address. No restart needed. Up to 10.
+1. **Connect each inbox** at `/yahoo/connect` (needs `MCP_YAHOO_PAGES=1`): type the address, enter the owner password, approve it at Yahoo while signed in as that address. No restart needed. Up to 10.
 2. **Link each ChatGPT account:** add the plugin there, add its redirect URL to `MCP_REMOTE_REDIRECT_URIS` (comma-separated, then restart), sign in with the owner password and pick the inbox.
 
 - **How it's locked:** the inbox comes from the checked login token on every request, never from what ChatGPT sends. Naming another inbox is refused. A login without a connected inbox gets nothing.
