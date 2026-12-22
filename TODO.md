@@ -1,14 +1,29 @@
 # TODO
 
-Status: Yahoo connect flow + read-only hardening and security fixes built, tested and deployed (rev `f929e05`, 2026-12-22). Yahoo connected through the new page. Next: reconnect ChatGPT, revoke the old Thunderbird token and reconnect. Speed and multi-account not started.
+Updated 2026-12-22. Live and read-only, running code from `52ac9ed`. Yahoo is connected through the new page.
 
-## 1. Speed
+**Next up:** finish the Yahoo sign-in checks (section 1), then speed (section 2).
 
-Make requests way faster. Baseline (2026-12-22, run locally): list 5 = 5.4 s, read 1 = 4.0 s, read 5 = 19.1 s.
+## 1. Finish the Yahoo sign-in
 
-- [x] Baseline timing
-- [x] Fix the token refresh lock that can freeze the server
-- [ ] One connection for batch reads
+Needs Krish (browser and accounts):
+
+- [x] Fix the login page blocking the redirect back to ChatGPT (CSP `form-action`, `52ac9ed`)
+- [x] Reconnect the ChatGPT plugin, list 5 emails on web (2026-12-22, took 34 s)
+- [ ] Same check on the phone
+- [x] Revoke the old Yahoo access, reconnect at `/yahoo/connect`
+- [ ] ChatGPT only said "provider error" after the revoke, not the "reconnect" message. Find out why
+- [x] Check there are no tokens in the logs after that reconnect
+- [ ] `/yahoo/connect` from mobile data gives 403
+- [ ] Delete leftover local token files (the benchmark scripts read one, so switch those first)
+
+## 2. Speed
+
+Baseline (2026-12-22, run locally, about 250 emails): list 5 = 5.4 s, read 1 = 4.0 s, read 5 = 19.1 s. Nearly all of it is IMAP.
+Target (estimate): about 1 s, 1 s and 2 s.
+
+- [ ] Skip the account step: ChatGPT takes a while to list and choose the account before it gets any mail. Make it 1 account per ChatGPT plugin and auto-select it, so there's no listing or choosing (ties into section 3)
+- [ ] One connection for batch reads (biggest win, smallest change)
 - [ ] One fetch for many emails
 - [ ] Reuse IMAP connections, reconnect when dead
 - [ ] Fast path for "newest N"
@@ -16,33 +31,48 @@ Make requests way faster. Baseline (2026-12-22, run locally): list 5 = 5.4 s, re
 - [ ] Add timing logs, measure on the server and from ChatGPT
 - [ ] Compare with the baseline
 
-## 2. Multi-account support
+## 3. Multi-account
 
 One hosted server handles different accounts for different ChatGPT connections.
 
-- [ ] Decide who the accounts are for
+- [ ] Decide who the accounts are for (blocks the rest)
 - [ ] Each connection logs in to one account
 - [ ] Limit every tool and resource to that account
-- [ ] Per-account XOAUTH2 settings and tokens
+- [ ] Per-account XOAUTH2 settings and token manager (token files are already per account)
 - [ ] Profile tool so ChatGPT can label connections
-- [x] Hide write tools in remote mode
 - [ ] Test that one connection can't reach another account
 
-## 3. Yahoo sign-in flow
+## 4. Fork upkeep
 
-A much more refined version of the Yahoo OAuth sandbox flow.
+- [ ] Run the Yahoo connect, Yahoo OAuth and read-only catalog tests in `fork-image.yml` (they only run locally today)
+- [ ] Test that fails if upstream adds a write tool we don't hide
+- [ ] Keep `docs/private/` out of local docs builds (breaks `test_docs.py`)
+- [ ] `REMOTE_AUTH.md`: Yahoo doesn't need a client secret, and a reconnect no longer means editing env or deleting the state file
+- [ ] Independent security review of the connect page (only self-reviewed so far)
+- [ ] Remaining code and server items from the private review (`docs/private/REVIEW-2026-12-21.md`)
 
-- [x] "Connect Yahoo" page on the server
-- [x] Paste back the redirect URL
-- [x] Check IMAP login, then save tokens per account
+## Done
+
+**Remote server (2026-12-21)**
+
+- [x] OAuth with one static client, owner password login and lockout
+- [x] OpenAI IP gate, refreshed hourly
+- [x] Yahoo IMAP login with a refresh token
+- [x] Image build with GitHub Actions
+- [x] Deployed and used from ChatGPT on web and phone
+
+**Yahoo sign-in (2026-12-22)**
+
+- [x] "Connect Yahoo" page: paste back the redirect URL, check IMAP login, save the token per account
+- [x] Mail scope only, calendar and contacts refused
 - [x] Never log codes or tokens
-- [x] Request mail scope only (`mail-w`), refuse calendar and contacts
-- [x] Hide write tools when the deployment grants no mutations
-- [x] Fix the token refresh lock (event loop freeze)
-- [x] Set `MCP_YAHOO_*` in app.env, rebuild image, deploy (rev `5dc91b5`, then `d4dbb6d`, `f929e05`)
-- [x] Security review pass (`docs/private/planning/security-review-2026-12-22.md`), deployed
-- [x] Real connect from `/yahoo/connect` (2026-12-22 01:35 UTC, token on disk 0600, refresh OK)
-- [x] Fix connect form rejected as cross-site (Safari `Origin: null`, referrer policy)
-- [ ] ChatGPT reconnect + phone check
-- [ ] Revoke Thunderbird in Yahoo, reconnect, verify no token in logs
 - [x] Clear reconnect message when a token stops working
+- [x] Fix the form being rejected as cross-site in Safari
+- [x] Self-review of security, then deployed
+- [x] Real connect from the page, refresh from the saved token works
+
+**Hardening and prep (2026-12-22)**
+
+- [x] Hide 13 write tools when no mutations are granted
+- [x] Fix the token refresh lock that could freeze the server
+- [x] Baseline timing, speed plan and multi-account plan
