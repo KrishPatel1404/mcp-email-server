@@ -321,6 +321,17 @@ def test_login_page_has_security_headers_and_escapes(client: TestClient) -> None
     assert "<script>" not in bad.text
 
 
+def test_login_page_csp_allows_redirect_back_to_client(client: TestClient) -> None:
+    """Browsers apply form-action to the redirect after the login post, so the client's origin must be listed."""
+    _, challenge = pkce()
+    lid = login_id(start_login(client, challenge))
+    csp = client.get("/login", params={"id": lid}, headers=via(LAN_IP)).headers["content-security-policy"]
+    directives = [part.strip() for part in csp.split(";")]
+    assert "form-action 'self' https://chatgpt.com" in directives
+    expired = client.get("/login", params={"id": "nope"}, headers=via(LAN_IP))
+    assert "form-action 'self';" in expired.headers["content-security-policy"]
+
+
 # ---- ranges + settings -----------------------------------------------------
 
 

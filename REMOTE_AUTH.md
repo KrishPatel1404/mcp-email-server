@@ -19,6 +19,8 @@ Code: `mcp_email_server/remote_auth/`. Tests: `tests/test_remote_auth.py`.
 | `/mcp` | OpenAI IPs + a valid bearer token | MCP calls |
 | anything else | nobody (404) | |
 
+The login page's CSP `form-action` allows itself plus the origin of the validated redirect URI. Browsers also apply `form-action` to the redirect after the form post, so with only `'self'` the sign-in stops before it gets back to ChatGPT.
+
 ## Yahoo connect page
 
 With `MCP_YAHOO_ENABLED=1`, open `https://<your host>/yahoo/connect` from LAN or Tailscale:

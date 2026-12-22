@@ -214,7 +214,11 @@ class OwnerOAuthProvider:
         self.store.refresh.pop(token.token, None)
 
     # ---- owner login page ------------------------------------------------
-    def _page(self, body: str, status: int = 200) -> HTMLResponse:
+    def _page(self, body: str, status: int = 200, form_redirect: AnyUrl | None = None) -> HTMLResponse:
+        """Render a page. `form_redirect` is where a successful form post redirects to.
+
+        Browsers apply CSP `form-action` to redirects after a form post, so that origin must be allowed too.
+        """
         doc = (
             "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
             "<meta name='viewport' content='width=device-width, initial-scale=1'><title>Sign in</title>"
@@ -222,7 +226,14 @@ class OwnerOAuthProvider:
             "input,button{font:inherit;width:100%;padding:10px;margin-top:8px}</style></head>"
             f"<body>{body}</body></html>"
         )
-        return HTMLResponse(doc, status_code=status, headers=SECURITY_HEADERS)
+        headers = dict(SECURITY_HEADERS)
+        if form_redirect is not None:
+            port = f":{form_redirect.port}" if form_redirect.port not in (None, 443) else ""
+            origin = f"{form_redirect.scheme}://{form_redirect.host}{port}"
+            headers["Content-Security-Policy"] = headers["Content-Security-Policy"].replace(
+                "form-action 'self'", f"form-action 'self' {origin}"
+            )
+        return HTMLResponse(doc, status_code=status, headers=headers)
 
     def _locked(self) -> bool:
         return self.lockout.locked_until > self._now()
@@ -252,7 +263,8 @@ class OwnerOAuthProvider:
     async def login_page(self, request: Request) -> Response:
         self._purge()
         login_id = request.query_params.get("id", "")
-        if self._pending(login_id) is None:
+        pending = self._pending(login_id)
+        if pending is None:
             return self._page("<p>This sign-in link has expired. Start again from ChatGPT.</p>", 400)
         if self._locked():
             return self._page("<p>Too many wrong passwords. Try again later.</p>", 429)
@@ -262,7 +274,8 @@ class OwnerOAuthProvider:
             f"<input type='hidden' name='id' value='{html.escape(login_id, quote=True)}'>"
             "<label for='password'>Password</label>"
             "<input id='password' name='password' type='password' autocomplete='current-password' required autofocus>"
-            "<button type='submit'>Sign in</button></form>"
+            "<button type='submit'>Sign in</button></form>",
+            form_redirect=pending.params.redirect_uri,
         )
 
     async def login_submit(self, request: Request) -> Response:
