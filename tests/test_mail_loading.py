@@ -449,6 +449,38 @@ def test_searches_never_wait_for_the_loading(tmp_path: Path, monkeypatch: pytest
     run(work)
 
 
+def test_a_quiet_connection_does_not_hold_up_a_request(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = big(50)
+    engine = engine_for(server, tmp_path, warm_bodies=0)
+    tools = MailTools(engine.settings)
+    monkeypatch.setattr(tools, "account_names", lambda: ["yahoo"])
+    tools._engines["yahoo"] = engine
+    monkeypatch.setattr(engine_module, "CHECK_SECONDS", 2.0)
+    read, quiet = engine._read_folders, [True]
+
+    async def check(imap: Any) -> None:
+        if quiet and quiet.pop():
+            await asyncio.sleep(60)
+        await read(imap)
+
+    async def work() -> None:
+        await load(engine)
+        server.add(PLAIN)
+        engine._checked -= 60
+        monkeypatch.setattr(engine, "_read_folders", check)
+        started = time.perf_counter()
+        found = await tools.list_emails_metadata(page_size=5)
+        assert time.perf_counter() - started < 1.9
+        assert len(found["emails"]) == 5
+        assert any("Could not check for new mail" in note for note in found["notes"])
+        await asyncio.sleep(1)  # it replaced the connection and caught up by itself
+        found = await tools.list_emails_metadata(page_size=5)
+        assert found["total"] == 51
+        assert not any("Could not check" in note for note in found.get("notes", []))
+
+    run(work)
+
+
 def test_a_refused_third_connection_is_remembered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     engine = engine_for(big(50), tmp_path)
     tries = 0

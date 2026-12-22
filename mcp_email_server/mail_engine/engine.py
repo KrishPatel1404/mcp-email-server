@@ -52,6 +52,7 @@ FULL_CHECK_SECONDS = 6 * 3600
 # Background work stops this often to look for new mail, and picks batch sizes that come back about this quickly.
 SLICE_SECONDS = 30
 QUICK_REPLY = 6.0
+CHECK_SECONDS = 6.0
 T = TypeVar("T")
 SEARCH_LIMIT = 1000
 BODY_CHUNK = 25
@@ -162,11 +163,31 @@ class MailEngine:
         async with self._sync_lock:
             if not force and self._checked and time.monotonic() - self._checked < max_age:
                 return
-            await self._front.run(self._read_folders)
+            await self._front.run(self._folder_check)
             for folder in list(self.folders.values()):
                 if force or folder.synced is None or folder.synced != folder.state:
                     await self._check(folder)
             self._checked = time.monotonic()
+
+    async def refresh_soon(self) -> bool:
+        """``refresh`` for a request that has something to show already. False when the mail server is too slow.
+
+        The check carries on by itself, so the next request gets the result.
+        """
+        if not self._checked:
+            await self.refresh(max_age=5.0)
+            return True
+        patience = 4.0 if self.progress.finished else 1.5
+        try:
+            await self.within(self.refresh(max_age=5.0), time.monotonic() + patience)
+        except TimeoutError:
+            return False
+        return True
+
+    async def _folder_check(self, imap: Any) -> None:
+        # Normally about half a second. A connection that has gone quiet is replaced instead of waited for.
+        async with asyncio.timeout(CHECK_SECONDS):
+            await self._read_folders(imap)
 
     async def _read_folders(self, imap: Any) -> None:
         lines = await self._list_with_status(imap) if self._list_status else None
@@ -676,7 +697,7 @@ class MailEngine:
 
     async def _structures_now(self, folder: Folder, mails: list[Mail]) -> None:
         # During loading this can outlive the request, so it must not hold up the connection every request needs.
-        connection = await self.spare_connection() if self.progress.active else self._front
+        connection = await self.spare_connection() if self.progress.active or self._front.busy else self._front
         await self._read_structures(connection, folder, mails)
 
     # Reading messages

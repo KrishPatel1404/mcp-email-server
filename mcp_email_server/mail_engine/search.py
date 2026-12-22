@@ -16,7 +16,7 @@ from mcp_email_server.mail_engine.connection import MailUnavailableError
 from mcp_email_server.mail_engine.engine import SEARCH_LIMIT, Folder, MailEngine
 from mcp_email_server.mail_engine.model import Mail, fold, query_groups
 
-LOADING_SECONDS = 2.5  # how long a search waits for the mail server while a mailbox loads
+LOADING_SECONDS = 2.0  # how long a search waits for the mail server while a mailbox loads
 Order = Literal["desc", "asc", "largest", "relevance"]
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _WEIGHTS = {"attachment": 5, "subject": 4, "from": 4, "to": 2, "body": 1}

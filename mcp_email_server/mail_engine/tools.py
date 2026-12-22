@@ -128,10 +128,12 @@ class MailTools:
             engine = self.engine(account_name)
             name = engine.account
             try:
-                await engine.refresh(max_age=5.0)
+                fresh = await engine.refresh_soon()
             except MailUnavailableError:
                 if not engine.folders:
                     raise
+                fresh = False
+            if not fresh:
                 status = "stale"
                 out["notes"] = ["Could not check for new mail just now, so the very latest emails may be missing."]
             yield engine, out
