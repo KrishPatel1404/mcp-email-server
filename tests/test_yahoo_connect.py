@@ -382,7 +382,7 @@ def test_origin_matching_request_host_is_accepted(harness: Harness) -> None:
     response = client.post(
         CONNECT_PATH,
         data={"foo": "bar"},
-        headers={"Origin": "http://192.168.1.230:9557", "Host": "192.168.1.230:9557"},
+        headers={"Origin": "http://192.168.50.5:9557", "Host": "192.168.50.5:9557"},
     )
     # Origin matches the Host it was sent to, so the password check runs (missing password -> 400).
     assert response.status_code == 400
@@ -393,7 +393,7 @@ def test_cross_site_origin_rejected_even_with_custom_host(harness: Harness) -> N
     response = client.post(
         CONNECT_PATH,
         data={"password": PASSWORD},
-        headers={"Origin": "https://evil.example.test", "Host": "192.168.1.230:9557"},
+        headers={"Origin": "https://evil.example.test", "Host": "192.168.50.5:9557"},
     )
     assert response.status_code == 403
 

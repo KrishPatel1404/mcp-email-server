@@ -1,13 +1,13 @@
 # TODO
 
-Status: Yahoo connect flow and read-only hardening built and tested locally. Not deployed yet. Speed and multi-account not started.
+Status: Yahoo connect flow + read-only hardening and security fixes built, tested and deployed (rev `f929e05`, 2026-12-22). Yahoo connected through the new page. Next: reconnect ChatGPT, revoke the old Thunderbird token and reconnect. Speed and multi-account not started.
 
 ## 1. Speed
 
 Make requests way faster. Baseline (2026-12-22, run locally): list 5 = 5.4 s, read 1 = 4.0 s, read 5 = 19.1 s.
 
 - [x] Baseline timing
-- [ ] Fix the token refresh lock that can freeze the server
+- [x] Fix the token refresh lock that can freeze the server
 - [ ] One connection for batch reads
 - [ ] One fetch for many emails
 - [ ] Reuse IMAP connections, reconnect when dead
@@ -25,7 +25,7 @@ One hosted server handles different accounts for different ChatGPT connections.
 - [ ] Limit every tool and resource to that account
 - [ ] Per-account XOAUTH2 settings and tokens
 - [ ] Profile tool so ChatGPT can label connections
-- [ ] Hide write tools in remote mode
+- [x] Hide write tools in remote mode
 - [ ] Test that one connection can't reach another account
 
 ## 3. Yahoo sign-in flow
@@ -39,7 +39,10 @@ A much more refined version of the Yahoo OAuth sandbox flow.
 - [x] Request mail scope only (`mail-w`), refuse calendar and contacts
 - [x] Hide write tools when the deployment grants no mutations
 - [x] Fix the token refresh lock (event loop freeze)
-- [ ] Set `MCP_YAHOO_*` in app.env, rebuild image, deploy
-- [ ] Security review pass and post-deploy checks (`docs/private/planning/yahoo-signin-plan.md`)
+- [x] Set `MCP_YAHOO_*` in app.env, rebuild image, deploy (rev `5dc91b5`, then `d4dbb6d`, `f929e05`)
+- [x] Security review pass (`docs/private/planning/security-review-2026-12-22.md`), deployed
+- [x] Real connect from `/yahoo/connect` (2026-12-22 01:35 UTC, token on disk 0600, refresh OK)
+- [x] Fix connect form rejected as cross-site (Safari `Origin: null`, referrer policy)
+- [ ] ChatGPT reconnect + phone check
 - [ ] Revoke Thunderbird in Yahoo, reconnect, verify no token in logs
-- [ ] Clear reconnect message when a token stops working
+- [x] Clear reconnect message when a token stops working
