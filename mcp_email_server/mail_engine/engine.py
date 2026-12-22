@@ -7,11 +7,11 @@ import re
 import sqlite3
 import time
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cached_property
-from typing import Any
+from typing import Any, TypeVar
 
 import aioimaplib
 from loguru import logger
@@ -52,6 +52,7 @@ FULL_CHECK_SECONDS = 6 * 3600
 # Background work stops this often to look for new mail, and picks batch sizes that come back about this quickly.
 SLICE_SECONDS = 30
 QUICK_REPLY = 6.0
+T = TypeVar("T")
 SEARCH_LIMIT = 1000
 BODY_CHUNK = 25
 MAX_BODY_TEXT = 30_000
@@ -148,6 +149,8 @@ class MailEngine:
         self._tries: dict[tuple[str, int], int] = {}
         self._more = False
         self._text_left = False
+        self._side_refused = 0.0
+        self._late: set[asyncio.Task[Any]] = set()  # work a search stopped waiting for
 
     # Keeping the index fresh
 
@@ -664,8 +667,17 @@ class MailEngine:
             for start in range(0, len(group), STRUCTURE_CHUNK):
                 if time.monotonic() > deadline:
                     return False
-                await self._read_structures(self._front, self.folders[name], group[start : start + STRUCTURE_CHUNK])
+                batch = group[start : start + STRUCTURE_CHUNK]
+                try:
+                    await self.within(self._structures_now(self.folders[name], batch), deadline)
+                except TimeoutError:
+                    return False
         return True
+
+    async def _structures_now(self, folder: Folder, mails: list[Mail]) -> None:
+        # During loading this can outlive the request, so it must not hold up the connection every request needs.
+        connection = await self.spare_connection() if self.progress.active else self._front
+        await self._read_structures(connection, folder, mails)
 
     # Reading messages
 
@@ -796,15 +808,38 @@ class MailEngine:
     async def spare_connection(self) -> MailConnection:
         """For drafts and other folders, so the front connection stays free.
 
-        The second connection, or a third while that one is busy loading. Waiting behind the loading is the fallback.
+        The second connection, or a third during loading. It must not depend on the second one being idle right now:
+        that is only a gap between two batches, and the next batch would go first. Waiting behind the loading is the
+        fallback, for a minute after the server refuses a third connection, because a refusal takes seconds.
         """
-        if not self._back.busy:
+        if not self.progress.active and not self._back.busy:
+            return self._back
+        if time.monotonic() < self._side_refused:
             return self._back
         try:
             await self._side.run(lambda imap: imap.noop())
         except MailUnavailableError:
+            self._side_refused = time.monotonic() + 60
             return self._back
         return self._side
+
+    async def within(self, work: Coroutine[Any, Any, T], deadline: float) -> T:
+        """Wait for ``work`` until ``deadline``, then raise TimeoutError and let it finish by itself.
+
+        Cancelling would cost the connection, and what it finds is kept for the next request.
+        """
+        task = asyncio.create_task(work)
+        self._late.add(task)
+        task.add_done_callback(self._forget)
+        done, _ = await asyncio.wait({task}, timeout=max(0.0, deadline - time.monotonic()))
+        if not done:
+            raise TimeoutError
+        return task.result()
+
+    def _forget(self, task: asyncio.Task[Any]) -> None:
+        self._late.discard(task)
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            logger.debug("Mail engine: a lookup failed ({})", type(exc).__name__)
 
     def wake(self) -> None:
         """Run the background check now."""
@@ -918,6 +953,8 @@ class MailEngine:
         return self._my_latest[1].get(groups.get((mail.folder, mail.uid), -1), 0.0) < mail.received
 
     async def aclose(self) -> None:
+        for task in list(self._late):
+            task.cancel()
         await self._front.aclose()
         await self._back.aclose()
         await self._side.aclose()

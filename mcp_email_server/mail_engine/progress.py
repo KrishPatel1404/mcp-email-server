@@ -17,10 +17,13 @@ def duration(seconds: float) -> str:
     return f"{seconds // 60}m" if seconds < 5400 else f"{seconds // 3600}h {seconds % 3600 // 60}m"
 
 
+WAITING = "waiting to start"
+
+
 @dataclass
 class Progress:
     account: str
-    step: str = "waiting to start"
+    step: str = WAITING
     done: int = 0
     total: int = 0
     error: str = ""  # an error class or a fixed phrase, never server text
@@ -58,6 +61,10 @@ class Progress:
     def finish(self) -> None:
         self.error, self.failures, self.retry_at = "", 0, 0.0
         self.step, self.finished = "up to date", True
+
+    @property
+    def active(self) -> bool:
+        return not self.finished and self.step != WAITING
 
     @property
     def percent(self) -> int:

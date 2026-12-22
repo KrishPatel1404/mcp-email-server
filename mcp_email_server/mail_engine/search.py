@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, time, timedelta
+from time import monotonic
 from typing import Literal
 from zoneinfo import ZoneInfo
 
@@ -15,6 +16,7 @@ from mcp_email_server.mail_engine.connection import MailUnavailableError
 from mcp_email_server.mail_engine.engine import SEARCH_LIMIT, Folder, MailEngine
 from mcp_email_server.mail_engine.model import Mail, fold, query_groups
 
+LOADING_SECONDS = 2.5  # how long a search waits for the mail server while a mailbox loads
 Order = Literal["desc", "asc", "largest", "relevance"]
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _WEIGHTS = {"attachment": 5, "subject": 4, "from": 4, "to": 2, "body": 1}
@@ -111,6 +113,8 @@ async def _match_query(  # noqa: C901 - local matches, server matches, then part
     mails: list[Mail],
     result: SearchResult,
     dates: Sequence[str] = (),
+    *,
+    deadline: float,
 ) -> list[Mail]:
     groups = query_groups(request.query or "")
     if not groups:
@@ -120,10 +124,15 @@ async def _match_query(  # noqa: C901 - local matches, server matches, then part
     uncovered = {mail.folder for mail in mails if mail.text is None or mail.files}
     asked = [folder for folder in folders if folder.name in uncovered]
     answers = await asyncio.gather(
-        *(_ask_server(engine, folder, groups, dates) for folder in asked), return_exceptions=True
+        *(engine.within(_ask_server(engine, folder, groups, dates), deadline) for folder in asked),
+        return_exceptions=True,
     )
     for folder, answer in zip(asked, answers, strict=True):
-        if isinstance(answer, BaseException):
+        if isinstance(answer, TimeoutError):
+            note = "The mail server is still searching, so matches may be missing. Try again shortly."
+            if note not in result.notes:
+                result.notes.append(note)
+        elif isinstance(answer, BaseException):
             if not isinstance(answer, (MailUnavailableError, ValueError)):
                 raise answer
             logger.warning("Mail engine: server text search failed ({})", type(answer).__name__)
@@ -176,6 +185,9 @@ async def _match_query(  # noqa: C901 - local matches, server matches, then part
 
 async def search(engine: MailEngine, request: SearchRequest) -> SearchResult:
     result = SearchResult()
+    # Much shorter while the background is still loading, because it can't finish here anyway.
+    started = monotonic()
+    patience = 20.0 if engine.progress.finished else LOADING_SECONDS
     tz = engine.settings.tz
     since, before = parse_when(request.since, tz, "since"), parse_when(request.before, tz, "before")
     folders = engine.resolve_folders(request.mailbox, searching=request.is_search)
@@ -209,12 +221,17 @@ async def search(engine: MailEngine, request: SearchRequest) -> SearchResult:
     mails = sorted(filter(keep, engine.visible(folders)), key=lambda m: (m.received, m.uid), reverse=True)
     if request.wants_files:
         # Cheap filters ran first, so this only waits for messages that could still match.
-        # Much shorter while the background is still working through them, because it can't finish here anyway.
-        if not await engine.ensure_structures(mails, seconds=20.0 if engine.progress.finished else 3.0):
+        if not await engine.ensure_structures(mails, seconds=patience):
             result.notes.append("Attachments are still being indexed, so older ones may be missing. Try again shortly.")
         mails = [mail for mail in mails if _files_match(mail, request)]
     result.mails = await _match_query(
-        engine, request, folders, _in_order(mails, request.order), result, _server_dates(since, before)
+        engine,
+        request,
+        folders,
+        _in_order(mails, request.order),
+        result,
+        _server_dates(since, before),
+        deadline=started + (2 * patience if engine.progress.finished else patience),
     )
     return result
 

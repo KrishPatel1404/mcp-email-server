@@ -227,8 +227,10 @@ class MailTools:
             result = await search(engine, request)
             start = (page - 1) * page_size
             shown = result.mails[start : start + page_size]
-            await engine.ensure_structures(shown, seconds=5)
+            known = await engine.ensure_structures(shown, seconds=5 if engine.progress.finished else 1)
             notes = out.pop("notes", []) + result.notes
+            if not known:
+                notes.append("Attachment names are missing for some of these emails. Try again shortly.")
             out["total"] = len(result.mails)
             out["emails"] = [self._row(engine, m, result.matched.get((m.folder, m.uid), ())) for m in shown]
             if start + page_size < len(result.mails):

@@ -740,6 +740,7 @@ def test_draft_reply(server: FakeServer, mail: MailTools, drafting: pytest.Monke
     async def work() -> Any:
         await mail.list_emails_metadata()
         await mail.engine()._fill()
+        mail.engine()._report_ready()
         server.commands.clear()
         result = await mail.draft_reply("1", "Yes!")
         used = list(server.commands)

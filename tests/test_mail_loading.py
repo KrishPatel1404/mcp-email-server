@@ -404,6 +404,71 @@ def test_draft_in_full_mode_is_saved_once(tmp_path: Path) -> None:
     assert len(engine.folders["Draft"].mails) == 1
 
 
+def test_searches_never_wait_for_the_loading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = big(300)
+    for _ in range(3):
+        server.add(PLAIN, folder="Sent")
+        server.add(PLAIN, folder="Trash")
+    engine = engine_for(server, tmp_path, warm_bodies=0)
+    tools = MailTools(engine.settings)
+    monkeypatch.setattr(tools, "account_names", lambda: ["yahoo"])
+    tools._engines["yahoo"] = engine
+    monkeypatch.setattr("mcp_email_server.mail_engine.search.LOADING_SECONDS", 0.3)
+    held = asyncio.Event()
+
+    async def slow(imap: Any) -> None:
+        held.set()
+        await asyncio.sleep(3)
+
+    async def work() -> None:
+        await engine.refresh()
+        engine.progress.begin("email list", 300)
+        # Between two batches the loading connection looks free. It must still be left alone.
+        assert await engine.spare_connection() is engine._side
+        task = asyncio.create_task(engine._back.run(slow))
+        await held.wait()
+        started = time.perf_counter()
+        found = await tools.list_emails_metadata(query="weekly", page_size=5)
+        assert time.perf_counter() - started < 2
+        assert found["emails"]
+        # The spare connection is stuck too: answer with what we have, say so, and leave the connection alive.
+        held.clear()
+        stuck = asyncio.create_task(engine._side.run(slow))
+        await held.wait()
+        engine._searched.clear()
+        started = time.perf_counter()
+        found = await tools.list_emails_metadata(query="statement", page_size=5)
+        assert time.perf_counter() - started < 2
+        assert found["emails"]
+        assert any("still searching" in note for note in found["notes"])
+        await asyncio.gather(task, stuck)
+        await asyncio.sleep(0.1)
+        assert not engine._late
+        assert {key[0] for key in engine._searched} == {"Inbox", "Sent"}  # the late answer was kept
+
+    run(work)
+
+
+def test_a_refused_third_connection_is_remembered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = engine_for(big(50), tmp_path)
+    tries = 0
+
+    async def refused(*_: object) -> None:
+        nonlocal tries
+        tries += 1
+        raise ImapAuthenticationError("IMAP login failed (NO)")
+
+    async def work() -> None:
+        await load(engine)
+        engine.progress.begin("message text", 10)
+        monkeypatch.setattr("mcp_email_server.mail_engine.connection._imap_login", refused)
+        for _ in range(3):
+            assert await engine.spare_connection() is engine._back
+        assert tries == 1
+
+    run(work)
+
+
 def test_too_many_connections_falls_back(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     server = big(50)
     engine = engine_for(server, tmp_path)
