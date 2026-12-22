@@ -33,6 +33,7 @@ YAHOO_TOKEN_ENDPOINT = "https://api.login.yahoo.com/oauth2/get_token"  # noqa: S
 MAX_TOKEN_RESPONSE_BYTES = 64 * 1024
 FAILURE_BACKOFF_SECONDS = 120
 INVALID_GRANT_BACKOFF_SECONDS = 900
+RECONNECT_HINT = "reconnect Yahoo at /yahoo/connect"
 
 
 class _DropSaslLines(logging.Filter):
@@ -72,6 +73,11 @@ Fetch = Callable[[str, bytes, dict[str, str]], bytes]
 
 class XOAuth2Error(Exception):
     """Getting an access token failed. The message never contains secrets."""
+
+
+def needs_reconnect(exc: XOAuth2Error) -> bool:
+    """True when retrying cannot help: the provider rejected the grant or the client."""
+    return "invalid_grant" in str(exc) or "invalid_client" in str(exc)
 
 
 class XOAuth2Settings(BaseSettings):
@@ -242,6 +248,10 @@ class TokenManager:
                 self._last_error = str(exc)
                 backoff = INVALID_GRANT_BACKOFF_SECONDS if "invalid_grant" in str(exc) else FAILURE_BACKOFF_SECONDS
                 self._failed_until = now + backoff
+                # Safe to log: these errors only carry the provider's error code. Callers may hide them.
+                logger.warning(
+                    "XOAUTH2 token refresh failed: {}{}", exc, f"; {RECONNECT_HINT}" if needs_reconnect(exc) else ""
+                )
                 raise
             self._failed_until = 0.0
             if new_refresh and new_refresh != self._refresh_token:

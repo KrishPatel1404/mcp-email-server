@@ -72,6 +72,16 @@ Also set the normal transport settings: `MCP_HOST=0.0.0.0`, `MCP_PORT=9557` and 
 
 Generate secrets with `openssl rand -base64 32`. Keep them in a root-only env file on the server, never in git.
 
+## Keep the mail index across restarts
+
+The first `list_emails_metadata` call reads the headers of the whole mailbox into a local index (`db.sqlite3`, next to the config file). If that sits in the container's temp space, every restart rebuilds it. Put it on the writable volume:
+
+```
+MCP_EMAIL_SERVER_CONFIG_PATH=/data/config.toml
+```
+
+The file itself doesn't need to exist. The folder must be private to the container user (0700). The index holds senders, recipients and subjects, not bodies, so treat backups of it as private. It's safe to delete: the server rebuilds it.
+
 ## Reverse proxy (Nginx Proxy Manager)
 
 - Forward to the container on port 9557, with websockets support on.
@@ -108,7 +118,7 @@ When `MCP_XOAUTH2_ENABLED=1`, IMAP logins for `MCP_XOAUTH2_USER` use `AUTHENTICA
 | `MCP_XOAUTH2_ENABLED` | yes | off | `1` to turn this on |
 | `MCP_XOAUTH2_USER` | yes | | The IMAP user (email) this applies to. Must equal the account's user name |
 | `MCP_XOAUTH2_CLIENT_ID` | yes | | OAuth app client ID |
-| `MCP_XOAUTH2_CLIENT_SECRET` | usually | | OAuth app client secret. Sent in the form body. Yahoo requires it |
+| `MCP_XOAUTH2_CLIENT_SECRET` | depends | | OAuth app client secret. Sent in the form body. Leave empty for a public client (tested with Yahoo) |
 | `MCP_XOAUTH2_REFRESH_TOKEN` | yes | | First refresh token. A saved rotated token in the state file wins over this |
 | `MCP_XOAUTH2_REDIRECT_URI` | Yahoo: yes | | The redirect URI the app was registered with |
 | `MCP_XOAUTH2_TOKEN_ENDPOINT` | no | Yahoo's `https://api.login.yahoo.com/oauth2/get_token` | https only |
@@ -119,6 +129,6 @@ The account itself still needs `MCP_EMAIL_SERVER_PASSWORD` set to any placeholde
 
 Behaviour: one access token is cached and shared, refreshed under a lock. If IMAP rejects the token, the cache is cleared so the next call gets a new one. Token errors only show the provider's error code (e.g. `invalid_grant`), never tokens or secrets.
 
-If you see `IMAP XOAUTH2 token refresh failed: ... (invalid_grant)`, the refresh token was revoked or expired. Get a new one and update the env (and delete the state file).
+If you see `IMAP XOAUTH2 token refresh failed: ... (invalid_grant)`, the refresh token was revoked or expired. The read tools return this error to ChatGPT with "reconnect Yahoo at /yahoo/connect", and it's logged as `XOAUTH2 token refresh failed`. Other token errors are logged too, but ChatGPT only sees a generic failure. Reconnect on that page. Without `MCP_YAHOO_ENABLED`, set a new `MCP_XOAUTH2_REFRESH_TOKEN` instead.
 
 Safety details: XOAUTH2 command lines are dropped from `aioimaplib` and `asyncio` logs, and the IMAP wire logger is held at INFO or above, because the token travels base64-encoded and aioimaplib's own masking misses it. After a failed refresh the module waits 2 minutes (15 minutes after `invalid_grant`) before calling the provider again. The state file remembers which env token it came from: setting a new `MCP_XOAUTH2_REFRESH_TOKEN` replaces a saved one. SMTP still logs in with the password, so sending from an XOAUTH2-only account isn't supported.

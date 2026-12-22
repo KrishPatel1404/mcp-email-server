@@ -25,7 +25,7 @@ from mcp_email_server.application.reads import (
     ReadProviderError,
 )
 from mcp_email_server.config import EmailSettings
-from mcp_email_server.emails.classic import ClassicEmailHandler
+from mcp_email_server.emails.classic import ClassicEmailHandler, ImapReconnectRequiredError
 from mcp_email_server.emails.content_view import local_stdio_read
 from mcp_email_server.emails.headers import ContentHeaderLimitError, content_headers_size
 from mcp_email_server.emails.models import (
@@ -51,7 +51,7 @@ class ClassicReadProvider:
     async def list_mailboxes(self, query: ListMailboxesQuery) -> list[MailboxInfo]:
         try:
             return await self._handler.list_mailboxes(query.pattern, query.reference)
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ImapReconnectRequiredError):  # fork: surface a dead grant
             raise
         except Exception:
             raise ReadProviderError("provider_failure: mailbox discovery failed") from None
@@ -107,7 +107,7 @@ class ClassicReadProvider:
                     ],
                 )
                 selected_header_bytes = content_headers_size(email.headers, APPLICATION_LIMITS)
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, ImapReconnectRequiredError):  # fork: surface a dead grant
                 raise
             except ContentHeaderLimitError as exc:
                 raise ReadProviderError(str(exc)) from None
@@ -177,7 +177,7 @@ class ClassicReadProvider:
                 attachment_id=command.attachment_id,
                 enable_pgp_decryption=account.enable_pgp_decryption and local_stdio_read.get(),
             )
-        except asyncio.CancelledError:
+        except (asyncio.CancelledError, ImapReconnectRequiredError):  # fork: surface a dead grant
             raise
         except (PermissionError, ValueError):
             raise

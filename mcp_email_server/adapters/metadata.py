@@ -31,6 +31,7 @@ from mcp_email_server.bootstrap import process_bootstrap
 from mcp_email_server.config import AccountAttributes, EmailSettings, Settings, get_settings
 from mcp_email_server.emails.classic import (
     ClassicEmailHandler,
+    ImapReconnectRequiredError,
     MetadataPayloadTooLargeError,
 )
 from mcp_email_server.emails.models import EmailMetadata, EmailMetadataPageResponse, MailboxInfo
@@ -48,6 +49,8 @@ async def _bounded_provider_call(awaitable: Awaitable[_T]) -> _T:
     except aioimaplib.CommandTimeout as exc:
         raise TimeoutError("IMAP command timed out") from exc
     except (MetadataPayloadTooLargeError, MetadataProviderObservationError, MetadataQueryTooBroadError):
+        raise
+    except ImapReconnectRequiredError:  # fork: tell the client how to fix a dead mailbox grant
         raise
     except Exception as exc:
         raise MetadataProviderError(

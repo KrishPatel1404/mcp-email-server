@@ -473,3 +473,71 @@ def test_other_refresh_errors_do_not_mention_reconnect(monkeypatch: pytest.Monke
         anyio.run(_imap_login, imap, USER, "x")
     assert "/yahoo/connect" not in str(info.value)
     xoauth2.reset_for_tests()
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments"),
+    [
+        ("list_emails_metadata", {}),
+        ("get_emails_content", {"email_ids": ["1", "2"]}),
+        ("list_mailboxes", {}),
+        ("get_attachment_content", {"email_id": "1", "attachment_name": "a.txt"}),
+    ],
+)
+@pytest.mark.parametrize(("error", "reconnect"), [("invalid_grant", True), ("temporarily_unavailable", False)])
+def test_read_tools_surface_reconnect_message(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    tool: str,
+    arguments: dict[str, object],
+    error: str,
+    reconnect: bool,
+) -> None:
+    """The adapters hide provider errors, but a dead grant must reach the MCP client and the log."""
+    from types import SimpleNamespace
+
+    from loguru import logger
+
+    from mcp_email_server import config
+    from mcp_email_server.app import mcp
+    from mcp_email_server.emails.classic import EmailClient
+
+    for name, value in {
+        "ACCOUNT_NAME": "yahoo",
+        "EMAIL_ADDRESS": USER,
+        "PASSWORD": "placeholder",
+        "IMAP_HOST": "imap.example.test",
+        "ENABLE_ATTACHMENT_CONTENT": "true",
+    }.items():
+        monkeypatch.setenv(f"MCP_EMAIL_SERVER_{name}", value)
+    config.get_settings(reload=True).db_location = str(tmp_path / "db.sqlite3")
+
+    async def connect(self: EmailClient, **_: object) -> SimpleNamespace:
+        async def logout() -> None:
+            return None
+
+        return SimpleNamespace(logout=logout, protocol=SimpleNamespace(transport=None))
+
+    monkeypatch.setattr(EmailClient, "_connect_imap", connect)
+    endpoint = FakeEndpoint([{"error": error}])
+    monkeypatch.setattr(xoauth2, "_settings", make())
+    monkeypatch.setattr(xoauth2, "_manager", TokenManager(make(), fetch=endpoint))
+
+    lines: list[str] = []
+    sink = logger.add(lines.append, level="WARNING")
+    message = ""
+    try:
+        anyio.run(mcp.call_tool, tool, {"account_name": "yahoo", **arguments})
+    except Exception as exc:
+        message = str(exc)
+    finally:
+        logger.remove(sink)
+        xoauth2.reset_for_tests()
+
+    log = "".join(lines)
+    assert ("/yahoo/connect" in message) is reconnect
+    assert ("/yahoo/connect" in log) is reconnect
+    assert f"token refresh failed: token response has no access_token ({error})" in log
+    assert len(endpoint.calls) == 1
+    for secret in (REFRESH, SECRET):
+        assert secret not in message + log

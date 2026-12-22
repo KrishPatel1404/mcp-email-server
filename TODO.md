@@ -2,20 +2,20 @@
 
 Updated 2026-12-22. Live and read-only, running code from `52ac9ed`. Yahoo is connected through the new page.
 
-**Next up:** finish the Yahoo sign-in checks (section 1), then speed (section 2).
+**Next up:** deploy the two fixes below, then speed (section 2). Krish does the final checks (section 1) at the end.
 
-## 1. Finish the Yahoo sign-in
+## 1. Final verification and security testing
 
-Needs Krish (browser and accounts):
+Krish does these by hand:
 
-- [x] Fix the login page blocking the redirect back to ChatGPT (CSP `form-action`, `52ac9ed`)
-- [x] Reconnect the ChatGPT plugin, list 5 emails on web (2026-12-22, took 34 s)
-- [ ] Same check on the phone
-- [x] Revoke the old Yahoo access, reconnect at `/yahoo/connect`
-- [ ] ChatGPT only said "provider error" after the revoke, not the "reconnect" message. Find out why
-- [x] Check there are no tokens in the logs after that reconnect
-- [ ] `/yahoo/connect` from mobile data gives 403
-- [ ] Delete leftover local token files (the benchmark scripts read one, so switch those first)
+- [ ] ChatGPT on the phone: list 5 emails
+- [ ] `/yahoo/connect` on mobile data with Tailscale off gives 403
+- [ ] Delete leftover local token files (the benchmark scripts read one and need the new token now)
+
+Built, waiting to be pushed and deployed:
+
+- [ ] Deploy the reconnect message fix (built and tested 2026-12-22)
+- [ ] Set `MCP_EMAIL_SERVER_CONFIG_PATH=/data/config.toml` on the server so the mail index survives restarts, then restart twice and time the first list
 
 ## 2. Speed
 
@@ -23,6 +23,7 @@ Baseline (2026-12-22, run locally, about 250 emails): list 5 = 5.4 s, read 1 = 4
 Target (estimate): about 1 s, 1 s and 2 s.
 
 - [ ] Skip the account step: ChatGPT takes a while to list and choose the account before it gets any mail. Make it 1 account per ChatGPT plugin and auto-select it, so there's no listing or choosing (ties into section 3)
+- [ ] Find out why building the mail index takes about 30 s on the server when a fresh-index list took about 6 s locally
 - [ ] One connection for batch reads (biggest win, smallest change)
 - [ ] One fetch for many emails
 - [ ] Reuse IMAP connections, reconnect when dead
@@ -47,7 +48,6 @@ One hosted server handles different accounts for different ChatGPT connections.
 - [ ] Run the Yahoo connect, Yahoo OAuth and read-only catalog tests in `fork-image.yml` (they only run locally today)
 - [ ] Test that fails if upstream adds a write tool we don't hide
 - [ ] Keep `docs/private/` out of local docs builds (breaks `test_docs.py`)
-- [ ] `REMOTE_AUTH.md`: Yahoo doesn't need a client secret, and a reconnect no longer means editing env or deleting the state file
 - [ ] Independent security review of the connect page (only self-reviewed so far)
 - [ ] Remaining code and server items from the private review (`docs/private/REVIEW-2026-12-21.md`)
 
@@ -66,10 +66,12 @@ One hosted server handles different accounts for different ChatGPT connections.
 - [x] "Connect Yahoo" page: paste back the redirect URL, check IMAP login, save the token per account
 - [x] Mail scope only, calendar and contacts refused
 - [x] Never log codes or tokens
-- [x] Clear reconnect message when a token stops working
 - [x] Fix the form being rejected as cross-site in Safari
 - [x] Self-review of security, then deployed
 - [x] Real connect from the page, refresh from the saved token works
+- [x] Fix the login page blocking the redirect back to ChatGPT (`52ac9ed`)
+- [x] Reconnect the ChatGPT plugin, list 5 emails on web (took 34 s)
+- [x] Revoke the old Yahoo access, reconnect, no tokens in the logs
 
 **Hardening and prep (2026-12-22)**
 

@@ -525,6 +525,10 @@ class ImapAuthenticationError(ConnectionError):
     """An IMAP server rejected authentication without exposing provider detail."""
 
 
+class ImapReconnectRequiredError(ImapAuthenticationError):
+    """Fork: the mailbox grant is dead and the owner must reconnect. The message is safe to show."""
+
+
 class ImapTransportError(ConnectionError):
     """An IMAP login failed at the transport boundary."""
 
@@ -1399,12 +1403,11 @@ async def _imap_login(
             oauth_token = await xoauth2.manager().access_token()
         except xoauth2.XOAuth2Error as exc:
             # Fork: a rejected grant needs a browser reconnect, not a retry.
-            hint = (
-                "; reconnect Yahoo at /yahoo/connect"
-                if "invalid_grant" in str(exc) or "invalid_client" in str(exc)
-                else ""
-            )
-            raise ImapAuthenticationError(f"IMAP XOAUTH2 token refresh failed: {exc}{hint}") from None
+            if xoauth2.needs_reconnect(exc):
+                raise ImapReconnectRequiredError(
+                    f"IMAP XOAUTH2 token refresh failed: {exc}; {xoauth2.RECONNECT_HINT}"
+                ) from None
+            raise ImapAuthenticationError(f"IMAP XOAUTH2 token refresh failed: {exc}") from None
     logged_in = False
     try:
         try:
