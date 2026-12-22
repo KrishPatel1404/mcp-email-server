@@ -342,5 +342,6 @@ class YahooConnect:
             f"<p>Connected: {connected}</p>"
             f"<p>Scope: <code>{html.escape(self.yahoo.scope)}</code> (read mail only on our side; "
             "Yahoo offers no read-only mail scope)</p>"
-            "<p>The server uses the new token on the next mail request. You can close this tab.</p>"
+            "<p>The server uses the new token on the next mail request. Its emails load in the background, newest first. "
+            "<a href='/yahoo/status'>See how far it is</a>.</p>"
         )

@@ -26,6 +26,7 @@ from mcp_email_server.mail_engine.connection import ImapStats, MailUnavailableEr
 from mcp_email_server.mail_engine.drafts import draft_service
 from mcp_email_server.mail_engine.engine import SEARCHABLE_BODY_BYTES, MailEngine
 from mcp_email_server.mail_engine.model import Mail, address_of, new_text
+from mcp_email_server.mail_engine.progress import Progress
 from mcp_email_server.mail_engine.search import Order, SearchRequest, search
 from mcp_email_server.mail_engine.settings import MailEngineSettings
 
@@ -328,10 +329,13 @@ class MailTools:
             out["inbox_address"] = min(engine.own_addresses, default="")
             out["now"] = datetime.now(self.settings.tz).isoformat(timespec="minutes")
             out["folders"] = [
-                {"name": folder.label, "total": len(folder.mails) + folder.skipped,
-                 "unread": sum(mail.unread for mail in folder.mails.values())}
+                {"name": folder.label, "total": max(folder.total, len(folder.mails)),
+                 "unread": sum(mail.unread for mail in folder.mails.values()) if folder.complete
+                 else folder.state.get("UNSEEN", 0)}
                 for folder in engine.folders.values()
             ]  # fmt: skip
+            if note := engine.loading_note():
+                out["notes"] = [*out.get("notes", ()), note]
             out["unread_from_people"] = sum(mail.unread and not engine.is_automated(mail) for mail in inbox)
             out["needs_reply"] = sum(map(engine.needs_reply, inbox))
             out["top_senders_30_days"] = [{"from": who, "emails": count} for who, count in senders.most_common(10)]
@@ -442,6 +446,15 @@ class MailTools:
                         started.add(name)
                         group.create_task(engine.run_forever())
                 await self._changed.wait()
+
+    def status(self) -> list[tuple[str, Progress, int]]:
+        """(address, progress, emails indexed) for every inbox."""
+        rows = []
+        for name in self.account_names():
+            engine = self._engine(name)
+            emails = sum(len(folder.mails) for folder in engine.folders.values())
+            rows.append((min(engine.own_addresses, default=name), engine.progress, emails))
+        return rows
 
     def accounts_changed(self) -> None:
         """An inbox was connected or reconnected."""

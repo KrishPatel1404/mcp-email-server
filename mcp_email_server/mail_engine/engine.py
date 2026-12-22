@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import re
+import sqlite3
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import cached_property
@@ -26,7 +27,8 @@ from mcp_email_server.emails.classic import (
     decode_mailbox_name,
 )
 from mcp_email_server.mail_engine.connection import MailConnection, MailUnavailableError, ok
-from mcp_email_server.mail_engine.model import HEADER_FIELDS, Mail, address_of, tidy
+from mcp_email_server.mail_engine.model import HEADER_FIELDS, Mail, address_of, shared_flags, tidy
+from mcp_email_server.mail_engine.progress import Progress
 from mcp_email_server.mail_engine.settings import MailEngineSettings
 from mcp_email_server.mail_engine.store import MailStore
 from mcp_email_server.mail_engine.structure import Nested, Part, body_sections, fetch_rows, parse_structure, rebuild
@@ -37,15 +39,26 @@ ROLE_WORDS = {
     "everywhere": "all", "outbox": "sent",
 }  # fmt: skip
 HIDDEN_ROLES = {"trash", "spam"}
+_MAIN_ROLES = {"inbox", "sent", "drafts"}
 FULL_FETCH_BYTES = 150_000
-ROW_CHUNK = 1000
+# aioimaplib parses a reply recursively, a few calls per row, and breaks for good at about 1,000.
+ROW_CHUNK = 500
 HEADER_CHUNK = 200
 STRUCTURE_CHUNK = 10
+# A quick check covers this many of the newest messages. Everything older is rechecked in the background.
+RECENT = 300
+RECHECK_SECONDS = 600
+FULL_CHECK_SECONDS = 6 * 3600
+# Background work stops this often to look for new mail, and aims for replies this quick so nobody waits behind it.
+SLICE_SECONDS = 30
+QUICK_REPLY = 2.0
+SEARCH_LIMIT = 1000
 BODY_CHUNK = 25
 MAX_BODY_TEXT = 30_000
 SEARCHABLE_BODY_BYTES = 2_000_000
 _FOLDER_STATE = "(MESSAGES UIDNEXT UIDVALIDITY UNSEEN HIGHESTMODSEQ)"
 _STATUS = re.compile(rb'^("(?:[^"\\]|\\.)*"|[^\s"]+) \(([^)]*)\)\s*$')
+_ROW = re.compile(rb"\d+ FETCH\b", re.IGNORECASE)
 _NO_FILES = ("text/", "multipart/alternative")
 
 
@@ -56,11 +69,27 @@ class Folder:
     state: dict[str, int] = field(default_factory=dict)
     synced: dict[str, int] | None = None
     mails: dict[int, Mail] = field(default_factory=dict)
-    skipped: int = 0  # older messages beyond the index limit
+    complete: bool = False  # every message has been seen at least once since the start
+    recheck: bool = False  # something older than the recent messages changed
+    checked: float = 0.0  # when every message was last looked at
+    unreadable: set[int] = field(default_factory=set)
 
     @property
     def label(self) -> str:
         return self.role or self.name
+
+    @property
+    def total(self) -> int:
+        """How many messages the server has, loaded or not."""
+        return self.state.get("MESSAGES", 0)
+
+    @property
+    def drifted(self) -> bool:
+        """The server's counts don't add up to what we know, so something old was deleted, moved or read."""
+        unseen = sum(mail.unread for mail in self.mails.values())
+        return self.total != len(self.mails) + len(self.unreadable) or abs(
+            self.state.get("UNSEEN", unseen) - unseen
+        ) > len(self.unreadable)
 
 
 def uid_set(uids: Iterable[int]) -> str:
@@ -80,7 +109,7 @@ def _number(value: bytes | Nested | None) -> int:
 
 def _flags(value: bytes | Nested | None) -> frozenset[str]:
     raw = value.raw if isinstance(value, Nested) else b""
-    return frozenset(raw.strip(b"()").decode("ascii", "replace").lower().split())
+    return shared_flags(raw.strip(b"()").decode("ascii", "replace").lower().split())
 
 
 class MailEngine:
@@ -113,18 +142,26 @@ class MailEngine:
         self._my_latest: tuple[int, dict[int, float]] = (-1, {})
         self._contacts: tuple[int, set[str]] = (-1, set())
         self._searched: OrderedDict[tuple[str, str, str], set[int]] = OrderedDict()
+        self.progress = Progress(account)
+        self._batch: dict[int, int] = {}
+        self._tries: dict[tuple[str, int], int] = {}
+        self._more = False
+        self._text_left = False
 
     # Keeping the index fresh
 
     async def refresh(self, *, max_age: float = 2.0, force: bool = False) -> None:
-        """One round trip asks Yahoo what changed in every folder. Only changed folders are read again."""
+        """One round trip asks Yahoo what changed in every folder. Only changed folders are looked at again.
+
+        This is what a tool call waits for, so it only reads recent messages. Older ones load in the background.
+        """
         async with self._sync_lock:
             if not force and self._checked and time.monotonic() - self._checked < max_age:
                 return
             await self._front.run(self._read_folders)
             for folder in list(self.folders.values()):
                 if force or folder.synced is None or folder.synced != folder.state:
-                    await self._sync(folder)
+                    await self._check(folder)
             self._checked = time.monotonic()
 
     async def _read_folders(self, imap: Any) -> None:
@@ -189,134 +226,401 @@ class MailEngine:
             statuses.close(b"", "OK")
         return [*response.lines, *statuses.response.lines] if response.result == "OK" else None
 
-    async def _sync(self, folder: Folder) -> None:  # noqa: C901 - one linear diff of a folder
-        previous = folder.synced or {}
-        validity = folder.state.get("UIDVALIDITY", 0)
-        if previous.get("UIDVALIDITY") != validity:
-            folder.mails = {}
-            stored = await asyncio.to_thread(self._store.load, self.account, folder.name, validity)
-            for uid, data in stored.items():
+    def _load_saved(self, folder: str, validity: int) -> dict[int, Mail]:
+        found: dict[int, Mail] = {}
+        try:
+            for uid, data in self._store.load(self.account, folder, validity):
                 try:
-                    folder.mails[uid] = Mail.load(folder.name, uid, data)
+                    found[uid] = Mail.load(folder, uid, data)
                 except (TypeError, ValueError):
                     continue  # written by a different version
-        count = folder.state.get("MESSAGES", 0)
-        flags: dict[int, frozenset[str]] = {}
-        first = max(1, count - self.settings.max_messages + 1)
-        folder.skipped = first - 1
+        except (sqlite3.Error, OSError, ValueError) as exc:
+            logger.warning("Mail engine: could not read the saved index ({})", type(exc).__name__)
+        return found
 
-        async def read_flags(imap: Any) -> None:
-            # "*" in the last chunk also picks up mail that arrived since the folder check.
-            for start in range(first, count + 1, ROW_CHUNK):
-                end = "*" if start + ROW_CHUNK > count else str(start + ROW_CHUNK - 1)
-                for row in fetch_rows(ok(await imap.fetch(f"{start}:{end}", "(UID FLAGS)"), "reading flags")):
-                    if uid := _number(row.get(b"UID")):
-                        flags[uid] = _flags(row.get(b"FLAGS"))
+    async def _save(self, folder: Folder, mails: Iterable[Mail], gone: Iterable[int] = ()) -> None:
+        """Keep going without the disk copy when it can't be written. It only makes the next start slower."""
+        rows = [(mail.uid, mail.dump()) for mail in mails]
+        validity, gone = folder.state.get("UIDVALIDITY", 0), list(gone)
+        try:
+            if gone:
+                await asyncio.to_thread(self._store.prune, self.account, folder.name, validity, gone)
+            if rows:
+                await asyncio.to_thread(self._store.save, self.account, folder.name, validity, rows)
+        except (sqlite3.Error, OSError) as exc:
+            logger.warning("Mail engine: could not save the index ({})", type(exc).__name__)
 
-        if count:
-            await self._front.run(read_flags, folder=folder.name)
-        gone = [uid for uid in folder.mails if uid not in flags]
+    async def _read_flags(
+        self, connection: MailConnection, folder: Folder, uids: str
+    ) -> tuple[dict[int, frozenset[str]], bool]:
+        """Read and unread state of the newest messages in a UID range. False when some rows were unreadable."""
+        items = "(UID FLAGS)" + (f" (PARTIAL -1:-{ROW_CHUNK})" if connection.full else "")
+
+        async def work(imap: Any) -> list[Any]:
+            return ok(await imap.uid("fetch", uids, items), "reading flags")
+
+        lines = await connection.run(work, folder=folder.name)
+        found = {uid: _flags(row.get(b"FLAGS")) for row in fetch_rows(lines) if (uid := _number(row.get(b"UID")))}
+        sent = sum(1 for line in lines if isinstance(line, bytes) and _ROW.match(line))
+        return found, sent == len(found)
+
+    def _apply(self, folder: Folder, flags: dict[int, frozenset[str]]) -> list[Mail]:
+        changed = [mail for uid, value in flags.items() if (mail := folder.mails.get(uid)) and mail.flags != value]
+        for mail in changed:
+            mail.flags = flags[mail.uid]
+        return changed
+
+    async def _check(self, folder: Folder) -> None:
+        """Bring the newest messages of a folder up to date, in one or two round trips."""
+        validity = folder.state.get("UIDVALIDITY", 0)
+        if folder.synced is None or folder.synced.get("UIDVALIDITY") != validity:
+            folder.mails = await asyncio.to_thread(self._load_saved, folder.name, validity)
+            folder.unreadable.clear()
+            folder.complete = False
+            await self._save(folder, (), gone=[0])  # drops rows from an older numbering
+        known = sorted(folder.mails, reverse=True)
+        lowest = known[RECENT - 1] if folder.total and len(known) >= RECENT else 1
+        if self._front.full or folder.total <= ROW_CHUNK:
+            flags, whole = await self._read_flags(self._front, folder, f"{lowest}:*") if folder.total else ({}, True)
+        else:  # without paging, a new folder is listed first so the reply stays small
+            uids = [uid for uid in await self._list_uids(self._front, folder) if uid >= lowest][:ROW_CHUNK]
+            flags, whole = await self._read_flags(self._front, folder, f"{min(uids)}:*") if uids else ({}, False)
+        covered = lowest if len(flags) < ROW_CHUNK else min(flags)
+        gone = [uid for uid in known if uid >= covered and uid not in flags] if whole else []
+        if gone and not flags and folder.total:
+            gone = []  # an empty reply for a folder with mail in it is not a mass deletion
         for uid in gone:
             del folder.mails[uid]
-        fresh = sorted((uid for uid in flags if uid not in folder.mails), reverse=True)
+        fresh = sorted((uid for uid in flags if uid not in folder.mails and uid not in folder.unreadable), reverse=True)
         if fresh:
-            await self._front.run(lambda imap: self._read_headers(imap, folder, fresh), folder=folder.name)
-        for uid, value in flags.items():
-            if uid in folder.mails:
-                folder.mails[uid].flags = value
-        if gone or fresh or previous.get("UIDVALIDITY") != validity:
-            await asyncio.to_thread(self._store.prune, self.account, folder.name, validity, gone)
-            added = [(uid, folder.mails[uid].dump()) for uid in fresh if uid in folder.mails]
-            await asyncio.to_thread(self._store.save, self.account, folder.name, validity, added)
-            self._wake.set()
+            await self._read_headers(self._front, folder, fresh[:HEADER_CHUNK])
+        changed = {mail.uid: mail for mail in self._apply(folder, flags)}
+        changed |= {uid: folder.mails[uid] for uid in fresh if uid in folder.mails}
+        await self._save(folder, changed.values(), gone)
+        if len(flags) >= folder.total and len(fresh) <= HEADER_CHUNK and whole:
+            folder.complete, folder.recheck, folder.checked = True, False, time.monotonic()
+        elif folder.drifted:
+            folder.recheck = True
         folder.synced = dict(folder.state)
         self.version += 1
+        self._wake.set()
 
-    async def _read_headers(self, imap: Any, folder: Folder, uids: list[int]) -> None:
-        items = f"(UID INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS ({HEADER_FIELDS})])"
-        for start in range(0, len(uids), HEADER_CHUNK):
-            chunk = uid_set(uids[start : start + HEADER_CHUNK])
-            for row in fetch_rows(ok(await imap.uid("fetch", chunk, items), "reading headers")):
-                uid = _number(row.get(b"UID"))
-                headers = next(
-                    (v for k, v in row.items() if k.startswith(b"BODY[HEADER") and isinstance(v, bytes)), None
-                )
-                date = row.get(b"INTERNALDATE")
-                if not uid or headers is None or not isinstance(date, bytes):
+    async def _list_uids(self, connection: MailConnection, folder: Folder) -> list[int]:
+        """Every UID, newest first. For servers without paging, where one search lists them all."""
+
+        async def work(imap: Any) -> list[Any]:
+            return ok(await _uid_search(imap, ["ALL"]), "listing messages")
+
+        lines = await connection.run(work, folder=folder.name)
+        found = {
+            int(n)
+            for line in lines
+            if isinstance(line, bytes) and re.fullmatch(rb"[\d\s]+", line)
+            for n in line.split()
+        }
+        return sorted(found, reverse=True)
+
+    def _wants_loading(self, folder: Folder) -> bool:
+        age = time.monotonic() - folder.checked
+        return bool(folder.total) and (
+            not folder.complete or (folder.recheck and age > RECHECK_SECONDS) or age > FULL_CHECK_SECONDS
+        )
+
+    async def _load(self, folder: Folder) -> None:
+        """Look at every message of a folder, a page at a time. Each page is kept, so an interruption costs little."""
+        await self._back.run(lambda imap: imap.noop())  # connected, so ``full`` is known
+        validity, first = folder.state.get("UIDVALIDITY", 0), not folder.complete
+        expected, seen, whole, below = folder.total, set[int](), True, 0
+        limit = self.settings.max_messages or expected + ROW_CHUNK * 20
+        listed = None if self._back.full else await self._list_uids(self._back, folder)
+        while len(seen) < limit:
+            if listed is None:
+                flags, readable = await self._read_flags(self._back, folder, f"1:{below - 1}" if below else "1:*")
+                if not self._back.full:
+                    raise MailUnavailableError("mail server stopped showing the whole folder")
+            else:
+                page = listed[len(seen) : len(seen) + ROW_CHUNK]
+                wanted = f"{page[-1]}:{page[0]}" if page else ""
+                flags, readable = await self._read_flags(self._back, folder, wanted) if page else ({}, True)
+            flags = {uid: value for uid, value in flags.items() if uid not in seen}
+            whole = whole and readable
+            if not flags:
+                break
+            if self.folders.get(folder.name) is not folder or folder.state.get("UIDVALIDITY", 0) != validity:
+                return  # renumbered or removed meanwhile, so the next round starts again
+            await self._save(folder, self._apply(folder, flags))
+            fresh = sorted((u for u in flags if u not in folder.mails and u not in folder.unreadable), reverse=True)
+            await self._in_batches(
+                folder, fresh, HEADER_CHUNK, lambda uids: self._load_headers(folder, uids), folder.unreadable.add
+            )
+            seen |= flags.keys()
+            below = min(flags)
+            if first:
+                self.progress.advance(len(flags))
+            if below <= 1:
+                break
+        self._finish_load(folder, seen, min(expected, folder.total), whole=whole)
+        await self._save(folder, (), self._drop_gone(folder, seen) if folder.complete and whole else ())
+
+    def _finish_load(self, folder: Folder, seen: set[int], expected: int, *, whole: bool) -> None:
+        capped = self.settings.max_messages and len(seen) >= self.settings.max_messages
+        folder.checked = time.monotonic()
+        folder.recheck = False
+        # Never treat a short or damaged listing as deleted mail.
+        if not capped and len(seen) < expected - max(5, expected // 100):
+            folder.complete = False
+            raise MailUnavailableError(f"mail server listed {len(seen)} of {expected} messages")
+        folder.complete = True
+        if not whole:
+            folder.recheck = True
+
+    def _drop_gone(self, folder: Folder, seen: set[int]) -> list[int]:
+        newest = max(seen, default=0)  # anything above arrived during the pass
+        gone = [uid for uid in folder.mails if uid <= newest and uid not in seen]
+        for uid in gone:
+            del folder.mails[uid]
+        folder.unreadable &= seen
+        if gone:
+            self.version += 1
+        return gone
+
+    async def _load_headers(self, folder: Folder, uids: Sequence[int]) -> None:
+        missing = [uid for uid in uids if uid not in folder.mails]
+        if not missing:
+            return
+        flags, _ = await self._read_headers(self._back, folder, missing)
+        self._apply(folder, flags)
+        self.version += 1
+        await self._save(folder, [folder.mails[uid] for uid in missing if uid in folder.mails])
+        folder.unreadable.update(uid for uid in missing if uid not in folder.mails)
+
+    async def _in_batches(
+        self,
+        folder: Folder,
+        items: Sequence[Any],
+        most: int,
+        work: Callable[[Sequence[Any]], Awaitable[None]],
+        give_up: Callable[[Any], None],
+        *,
+        until: float | None = None,
+    ) -> int:
+        """Work through items in batches that suit the server's speed. One bad message can't stop the rest.
+
+        When a batch fails but the server still answers, it is split up. A message that fails alone is skipped, unless
+        several in a row do, which means the server is refusing everything. Returns how many items were handled.
+        """
+        position, size, failed, worked = 0, self._batch.get(most, max(1, most // 5)), list[Any](), False
+
+        async def skip(item: Any) -> None:
+            give_up(item)
+            if isinstance(item, Mail):
+                await self._save(folder, [item])
+            self.progress.skipped += 1
+            logger.warning("Mail load: account={} skipped an email that could not be read", self.account)
+
+        while position < len(items) and (until is None or time.monotonic() < until):
+            batch = items[position : position + size]
+            started = time.monotonic()
+            try:
+                await work(batch)
+            except MailUnavailableError:
+                await self._back.run(lambda imap: imap.noop())  # raises when the server is really gone
+                if len(batch) > 1:
+                    size = max(1, len(batch) // 4)
                     continue
-                try:
-                    received = datetime.strptime(date.decode("ascii").strip(), "%d-%b-%Y %H:%M:%S %z").timestamp()
-                except ValueError:
-                    continue
-                folder.mails[uid] = Mail.from_fetch(
-                    folder.name, uid, received, _number(row.get(b"RFC822.SIZE")), headers
-                )
+                failed.append(batch[0])
+                if len(failed) >= 5:
+                    raise
+                position += 1
+                continue
+            worked = True
+            for item in failed:
+                await skip(item)
+            failed.clear()
+            position += len(batch)
+            spent = time.monotonic() - started
+            size = (
+                max(1, size // 2) if spent > QUICK_REPLY else min(most, size * 2) if spent < QUICK_REPLY / 2 else size
+            )
+            self._batch[most] = size
+        for item in failed:
+            key = (folder.name, item.uid if isinstance(item, Mail) else item)
+            self._tries[key] = self._tries.get(key, 0) + 1
+            if worked or self._tries[key] >= 3:
+                await skip(item)
+        return position
+
+    async def _read_headers(
+        self, connection: MailConnection, folder: Folder, uids: Sequence[int]
+    ) -> tuple[dict[int, frozenset[str]], int]:
+        """Add messages to the index. Returns their flags and how many could be read."""
+        items = f"(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[HEADER.FIELDS ({HEADER_FIELDS})])"
+
+        async def work(imap: Any) -> list[Any]:
+            return ok(await imap.uid("fetch", uid_set(uids), items), "reading headers")
+
+        flags: dict[int, frozenset[str]] = {}
+        for row in fetch_rows(await connection.run(work, folder=folder.name)):
+            uid, date = _number(row.get(b"UID")), row.get(b"INTERNALDATE")
+            headers = next((v for k, v in row.items() if k.startswith(b"BODY[HEADER") and isinstance(v, bytes)), None)
+            if not uid or headers is None or not isinstance(date, bytes):
+                continue
+            try:
+                received = datetime.strptime(date.decode("ascii").strip(), "%d-%b-%Y %H:%M:%S %z").timestamp()
+            except ValueError:
+                continue
+            flags[uid] = _flags(row.get(b"FLAGS"))
+            folder.mails[uid] = Mail.from_fetch(folder.name, uid, received, _number(row.get(b"RFC822.SIZE")), headers)
+            folder.mails[uid].flags = flags[uid]
+        return flags, len(flags)
 
     # Background work: attachment names and body text
 
     async def run_forever(self) -> None:
-        """Keep the connection warm, spot new mail before anyone asks, and fill in the slow parts."""
-        delay, rounds = float(self.settings.sync_seconds), 0
+        """Keep the connection warm, spot new mail before anyone asks, and load everything else bit by bit."""
+        delay = 0.0
         while True:
             self._wake.clear()
             try:
-                started = time.perf_counter()
-                await self.refresh(max_age=0, force=rounds % 10 == 9)
-                worked = await self._fill()
-                await self._back.run(lambda imap: imap.noop())
-                if worked or not rounds:
-                    total = sum(len(folder.mails) for folder in self.folders.values())
-                    logger.info(
-                        "Mail engine: index ready, {} messages, {} filled in, {:.1f}s",
-                        total, worked, time.perf_counter() - started,
-                    )  # fmt: skip
-                rounds += 1
-                delay = float(self.settings.sync_seconds)
+                await self.refresh(max_age=0)
+                await self._load_folders()
+                await self._fill(seconds=SLICE_SECONDS)
+                if not self._more:
+                    self._report_ready()
+                    await self._back.run(lambda imap: imap.noop())
+                delay = 0.0 if self._more else float(self.settings.sync_seconds)
             except asyncio.CancelledError:
                 raise
             except ImapReconnectRequiredError as exc:
-                logger.warning("Mail engine: {}", exc)
                 delay = 300.0
+                self.progress.fail("Yahoo needs to be reconnected at /yahoo/connect", delay)
+                logger.warning("Mail engine: {}", exc)
             except Exception as exc:
-                logger.warning("Mail engine: background sync failed ({})", type(exc).__name__)
-                delay = min(delay * 2, 900.0)
+                # Failures in a row count from zero again as soon as anything succeeds.
+                delay = min(15.0 * 2 ** min(self.progress.failures, 6), 900.0)
+                self.progress.fail(str(exc) if isinstance(exc, MailUnavailableError) else type(exc).__name__, delay)
             try:
                 async with asyncio.timeout(delay):
                     await self._wake.wait()
+                    if self.progress.retry_in:  # a tool call must not cut the wait after a failure short
+                        await asyncio.sleep(min(self.progress.retry_in, 15.0))
             except TimeoutError:
                 pass
 
-    async def _fill(self) -> int:
-        """Attachment names first (they answer the most questions), then body text, newest first."""
-        worked = 0
-        order = sorted(self.folders.values(), key=lambda f: (f.role in HIDDEN_ROLES, f.role != "inbox"))
-        for folder in order:
-            missing = [
-                mail
-                for mail in self._newest(folder.mails.values())
-                if mail.structure is None and self._may_have_files(mail)
-            ]
-            for start in range(0, len(missing), STRUCTURE_CHUNK):
-                await self._read_structures(self._back, folder, missing[start : start + STRUCTURE_CHUNK])
-            worked += len(missing)
-        budget = self.settings.warm_bodies
-        for folder in order:
-            if folder.role in HIDDEN_ROLES:
-                continue
-            wanted = self._newest(folder.mails.values())[:budget]
-            budget -= len(wanted)
-            missing = [mail for mail in wanted if mail.text is None]
-            for start in range(0, len(missing), BODY_CHUNK):
-                chunk = missing[start : start + BODY_CHUNK]
-                raws = await self.raw_messages(chunk, connection=self._back)
-                for mail in chunk:
-                    if mail.uid in raws:
-                        await asyncio.to_thread(self._parse_quietly, mail, raws[mail.uid])
-                for mail in chunk:
-                    if mail.text is None:
-                        mail.text = ""  # unreadable now, still found by its headers
-            worked += len(missing)
+    def _report_ready(self) -> None:
+        known, self.progress.finished = self.progress.finished, True
+        self.progress.finish()
+        if not known:
+            total = sum(len(folder.mails) for folder in self.folders.values())
+            logger.info(
+                "Mail load: account={} finished, {} emails, {} skipped", self.account, total, self.progress.skipped
+            )
+
+    def _ordered(self) -> list[Folder]:
+        """The folders people ask about first, spam and trash last."""
+        return sorted(
+            self.folders.values(), key=lambda f: (f.role in HIDDEN_ROLES, f.role != "inbox", f.role not in _MAIN_ROLES)
+        )
+
+    async def _load_folders(self) -> None:
+        waiting = [folder for folder in self._ordered() if self._wants_loading(folder)]
+        if any(not folder.complete for folder in waiting):
+            finished = sum(folder.total for folder in self.folders.values() if folder.complete)
+            self.progress.begin("email list", sum(folder.total for folder in self.folders.values()), finished)
+            self.progress.done = finished
+        for folder in waiting:
+            await self._load(folder)
+
+    @property
+    def loading(self) -> tuple[int, int] | None:
+        """(emails known, emails there are) while older ones are still loading."""
+        if self.folders and all(folder.complete for folder in self.folders.values()):
+            return None
+        folders = self.folders.values()
+        return sum(len(folder.mails) for folder in folders), sum(folder.total for folder in folders)
+
+    def loading_note(self) -> str | None:
+        """For ChatGPT, so it doesn't call an email missing when it just hasn't been loaded yet."""
+        if self.loading is None or self.loading[0] >= self.loading[1] * 0.99:
+            return None
+        known, total = self.loading
+        return f"Older emails are still loading ({known:,} of {total:,} so far), so older ones may be missing for now."
+
+    async def _fill(self, *, seconds: float | None = None) -> int:
+        """Text of the newest messages for previews, then attachment names, newest first.
+
+        Stops after ``seconds`` with ``_more`` set, so new mail is noticed while a big mailbox is filled in.
+        """
+        until = None if seconds is None else time.monotonic() + seconds
+        worked = await self._fill_text(until)
+        waiting = [
+            (folder, missing)
+            for folder in self._ordered()
+            if (missing := [m for m in self._newest(folder.mails.values()) if self._needs_structure(m)])
+        ]
+        left = sum(len(missing) for _, missing in waiting)
+        if left:
+            done = self.progress.done if self.progress.step == "attachment names" else 0
+            self.progress.begin("attachment names", done + left)
+        for folder, missing in waiting:
+            handled = await self._in_batches(
+                folder,
+                missing,
+                STRUCTURE_CHUNK * 5,
+                lambda mails, folder=folder: self._fill_structures(folder, mails),  # type: ignore[misc]
+                self._give_up,
+                until=until,
+            )
+            left -= handled
+            worked += handled
+        self._more = left > 0 or (until is not None and self._text_left)
         return worked
+
+    async def _fill_structures(self, folder: Folder, mails: Sequence[Mail]) -> None:
+        await self._read_structures(self._back, folder, list(mails))
+        unreadable = [mail for mail in mails if mail.structure is None]
+        for mail in unreadable:
+            self._give_up(mail)
+        await self._save(folder, unreadable)
+        self.progress.advance(len(mails))
+
+    @staticmethod
+    def _give_up(mail: Mail) -> None:
+        mail.unreadable = True
+
+    async def _fill_text(self, until: float | None) -> int:  # noqa: C901 - budget, then batches
+        worked, budget, self._text_left = 0, self.settings.warm_bodies, False
+        waiting: list[tuple[Folder, list[Mail]]] = []
+        for folder in self._ordered():
+            if folder.role not in HIDDEN_ROLES and budget > 0:
+                wanted = self._newest(folder.mails.values())[:budget]
+                budget -= len(wanted)
+                if missing := [mail for mail in wanted if mail.text is None]:
+                    waiting.append((folder, missing))
+        left = sum(len(missing) for _, missing in waiting)
+        if left:
+            done = self.progress.done if self.progress.step == "message text" else 0
+            self.progress.begin("message text", done + left)
+
+        async def read(mails: Sequence[Mail]) -> None:
+            raws = await self.raw_messages(mails, connection=self._back)
+            for mail in mails:
+                if mail.uid in raws:
+                    await asyncio.to_thread(self._parse_quietly, mail, raws[mail.uid])
+                if mail.text is None:
+                    mail.text = ""  # unreadable now, still found by its headers
+            self.progress.advance(len(mails))
+
+        def blank(mail: Mail) -> None:
+            mail.text = ""
+
+        for folder, missing in waiting:
+            worked += await self._in_batches(folder, missing, BODY_CHUNK, read, blank, until=until)
+        self._text_left = worked < left
+        return worked
+
+    def _needs_structure(self, mail: Mail) -> bool:
+        return mail.structure is None and not mail.unreadable and self._may_have_files(mail)
 
     @staticmethod
     def _may_have_files(mail: Mail) -> bool:
@@ -343,14 +647,12 @@ class MailEngine:
                 mail.touch()
             except (ValueError, RecursionError):
                 logger.warning("Mail engine: skipped an unreadable BODYSTRUCTURE")
-        rows = [(mail.uid, mail.dump()) for mail in wanted.values() if mail.structure is not None]
-        validity = folder.state.get("UIDVALIDITY", 0)
-        await asyncio.to_thread(self._store.save, self.account, folder.name, validity, rows)
+        await self._save(folder, [mail for mail in wanted.values() if mail.structure is not None])
 
     async def ensure_structures(self, mails: Sequence[Mail], *, seconds: float = 20.0) -> bool:
         """Make sure attachment names are known for these messages. False when time ran out first."""
         deadline = time.monotonic() + seconds
-        missing = [mail for mail in mails if mail.structure is None and self._may_have_files(mail)]
+        missing = [mail for mail in mails if self._needs_structure(mail)]
         by_folder: dict[str, list[Mail]] = {}
         for mail in self._newest(missing):
             by_folder.setdefault(mail.folder, []).append(mail)
@@ -444,12 +746,12 @@ class MailEngine:
             mail.touch()
         return data
 
-    async def server_text_search(self, folder: Folder, groups: list[list[str]]) -> set[int]:
+    async def server_text_search(self, folder: Folder, groups: list[list[str]], dates: Sequence[str] = ()) -> set[int]:
         """Let the mail server search message text. Yahoo also looks inside PDFs, which we never open ourselves.
 
-        Answers are kept until the folder changes.
+        Answers are kept until the folder changes. Yahoo gives the newest ``SEARCH_LIMIT`` matches at most.
         """
-        key = (folder.name, repr(sorted(folder.state.items())), repr(groups))
+        key = (folder.name, repr(sorted(folder.state.items())), repr((groups, dates)))
         if key in self._searched:
             return self._searched[key]
         searches: list[list[Any]] = [
@@ -459,16 +761,20 @@ class MailEngine:
             grouped = [f"({' '.join(tokens)})" for tokens in searches]
             searches = [["OR"] * (len(grouped) - 1) + grouped]
 
+        # The front connection stays in the inbox. Other folders use the second one, so both can search at once.
+        connection = self._front if folder.role == "inbox" else self._back
+
         async def work(imap: Any) -> set[int]:
             hits: set[int] = set()
             for tokens in searches:
-                for line in ok(await _uid_search(imap, tokens), "searching"):
+                # RETURN has to come before the charset, which the library adds in front for other alphabets.
+                plain = connection.full and all(isinstance(token, str) and token.isascii() for token in tokens)
+                first = ["RETURN", f"(PARTIAL -1:-{SEARCH_LIMIT})"] if plain else []
+                for line in ok(await _uid_search(imap, [*first, *tokens, *dates]), "searching"):
                     if isinstance(line, bytes) and re.fullmatch(rb"[\d\s]+", line):
                         hits.update(map(int, line.split()))
             return hits
 
-        # The front connection stays in the inbox. Other folders use the second one, so both can search at once.
-        connection = self._front if folder.role == "inbox" else self._back
         found = await connection.run(work, folder=folder.name)
         self._searched[key] = found
         while len(self._searched) > 200:

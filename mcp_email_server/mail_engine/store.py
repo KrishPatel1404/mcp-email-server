@@ -1,6 +1,6 @@
 """On-disk copy of the index, so a restart doesn't have to ask Yahoo for every message's structure again.
 
-Holds headers and attachment names only. Losing or deleting the file is harmless.
+Holds headers, read/starred/replied flags and attachment names only. Losing or deleting the file is harmless.
 """
 
 from __future__ import annotations
@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -30,19 +30,20 @@ class MailStore:
             raise RuntimeError("mail store has no path")
         self._path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.close(os.open(self._path, os.O_CREAT | os.O_RDWR, 0o600))
-        db = sqlite3.connect(self._path, timeout=5)
+        db = sqlite3.connect(self._path, timeout=30)
         db.execute(_SCHEMA)
         return db
 
-    def load(self, account: str, folder: str, uidvalidity: int) -> dict[int, dict[str, Any]]:
+    def load(self, account: str, folder: str, uidvalidity: int) -> Iterator[tuple[int, dict[str, Any]]]:
+        """One row at a time, so a big mailbox doesn't need its whole index in memory twice."""
         if self._path is None:
-            return {}
+            return
         with closing(self._open()) as db:
-            rows = db.execute(
+            for uid, data in db.execute(
                 "SELECT uid, data FROM mail WHERE account=? AND folder=? AND uidvalidity=?",
                 (account, folder, uidvalidity),
-            ).fetchall()
-        return {uid: json.loads(data) for uid, data in rows}
+            ):
+                yield uid, json.loads(data)
 
     def save(self, account: str, folder: str, uidvalidity: int, rows: Iterable[tuple[int, dict[str, Any]]]) -> None:
         if self._path is None:

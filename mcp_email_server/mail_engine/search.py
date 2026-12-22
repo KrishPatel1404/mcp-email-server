@@ -5,17 +5,18 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import datetime, time
+from datetime import UTC, datetime, time, timedelta
 from typing import Literal
 from zoneinfo import ZoneInfo
 
 from loguru import logger
 
 from mcp_email_server.mail_engine.connection import MailUnavailableError
-from mcp_email_server.mail_engine.engine import Folder, MailEngine
+from mcp_email_server.mail_engine.engine import SEARCH_LIMIT, Folder, MailEngine
 from mcp_email_server.mail_engine.model import Mail, fold, query_groups
 
 Order = Literal["desc", "asc", "largest", "relevance"]
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _WEIGHTS = {"attachment": 5, "subject": 4, "from": 4, "to": 2, "body": 1}
 
 
@@ -76,7 +77,19 @@ def _words_in(needle: str, haystack: str) -> bool:
     return all(word in haystack for word in fold(needle).split())
 
 
-async def _ask_server(engine: MailEngine, folder: Folder, groups: list[list[str]]) -> set[int]:
+def _server_dates(since: float | None, before: float | None) -> list[str]:
+    """The date filter for the mail server, a day wider because it ignores the time and timezone."""
+
+    def day(value: float, shift: int) -> str:
+        when = datetime.fromtimestamp(value, UTC) + timedelta(days=shift)
+        return f"{when.day}-{_MONTHS[when.month - 1]}-{when.year}"
+
+    return [*(("SINCE", day(since, -1)) if since else ()), *(("BEFORE", day(before, 2)) if before else ())]
+
+
+async def _ask_server(
+    engine: MailEngine, folder: Folder, groups: list[list[str]], dates: Sequence[str] = ()
+) -> set[int]:
     """Search one folder on the mail server.
 
     Yahoo silently ignores a word it can't find instead of returning nothing, so a word we have never seen is checked
@@ -88,11 +101,16 @@ async def _ask_server(engine: MailEngine, folder: Folder, groups: list[list[str]
         unseen = [term for term in group if len(group) > 1 and not any(term in text for text in texts)]
         if all([await engine.server_text_search(folder, [[term]]) for term in unseen]):
             usable.append(group)
-    return await engine.server_text_search(folder, usable) if usable else set()
+    return await engine.server_text_search(folder, usable, dates) if usable else set()
 
 
 async def _match_query(  # noqa: C901 - local matches, server matches, then partial ones
-    engine: MailEngine, request: SearchRequest, folders: list[Folder], mails: list[Mail], result: SearchResult
+    engine: MailEngine,
+    request: SearchRequest,
+    folders: list[Folder],
+    mails: list[Mail],
+    result: SearchResult,
+    dates: Sequence[str] = (),
 ) -> list[Mail]:
     groups = query_groups(request.query or "")
     if not groups:
@@ -101,7 +119,9 @@ async def _match_query(  # noqa: C901 - local matches, server matches, then part
     server_hits: set[tuple[str, int]] = set()
     uncovered = {mail.folder for mail in mails if mail.text is None or mail.files}
     asked = [folder for folder in folders if folder.name in uncovered]
-    answers = await asyncio.gather(*(_ask_server(engine, folder, groups) for folder in asked), return_exceptions=True)
+    answers = await asyncio.gather(
+        *(_ask_server(engine, folder, groups, dates) for folder in asked), return_exceptions=True
+    )
     for folder, answer in zip(asked, answers, strict=True):
         if isinstance(answer, BaseException):
             if not isinstance(answer, (MailUnavailableError, ValueError)):
@@ -112,6 +132,11 @@ async def _match_query(  # noqa: C901 - local matches, server matches, then part
                 result.notes.append(note)
         else:
             server_hits.update((folder.name, uid) for uid in answer)
+            if len(answer) >= SEARCH_LIMIT:
+                note = (
+                    "Very common words: older emails may be missing. Add a word, a sender or dates to narrow it down."
+                )
+                result.notes.append(note)
 
     scores: dict[tuple[str, int], int] = {}
     partial: dict[tuple[str, int], int] = {}
@@ -156,7 +181,9 @@ async def search(engine: MailEngine, request: SearchRequest) -> SearchResult:
     folders = engine.resolve_folders(request.mailbox, searching=request.is_search)
     if (request.needs_reply or request.from_people) and not request.mailbox:
         folders = engine.resolve_folders("inbox", searching=False)
-    if any(folder.skipped for folder in folders):
+    if note := engine.loading_note():
+        result.notes.append(note)
+    elif any(folder.total > len(folder.mails) + len(folder.unreadable) + 5 for folder in folders):
         result.notes.append(f"Only the newest {engine.settings.max_messages} emails per folder are searched.")
 
     def keep(mail: Mail) -> bool:
@@ -182,10 +209,13 @@ async def search(engine: MailEngine, request: SearchRequest) -> SearchResult:
     mails = sorted(filter(keep, engine.visible(folders)), key=lambda m: (m.received, m.uid), reverse=True)
     if request.wants_files:
         # Cheap filters ran first, so this only waits for messages that could still match.
-        if not await engine.ensure_structures(mails):
+        # Much shorter while the background is still working through them, because it can't finish here anyway.
+        if not await engine.ensure_structures(mails, seconds=20.0 if engine.progress.finished else 3.0):
             result.notes.append("Attachments are still being indexed, so older ones may be missing. Try again shortly.")
         mails = [mail for mail in mails if _files_match(mail, request)]
-    result.mails = await _match_query(engine, request, folders, _in_order(mails, request.order), result)
+    result.mails = await _match_query(
+        engine, request, folders, _in_order(mails, request.order), result, _server_dates(since, before)
+    )
     return result
 
 

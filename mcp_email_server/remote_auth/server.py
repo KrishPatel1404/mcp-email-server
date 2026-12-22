@@ -25,6 +25,7 @@ from mcp_email_server.mail_engine.tools import ENGINE_TOOLS, MailTools
 from mcp_email_server.remote_auth.ipgate import IPGate, OpenAIRanges
 from mcp_email_server.remote_auth.provider import LOGIN_PATH, OwnerOAuthProvider
 from mcp_email_server.remote_auth.settings import RemoteAuthSettings
+from mcp_email_server.remote_auth.status_page import STATUS_PATH, StatusPage
 from mcp_email_server.remote_auth.yahoo_connect import CALLBACK_PATH, CONNECT_PATH, YahooConnect
 from mcp_email_server.runtime import close_application_runtime
 from mcp_email_server.yahoo_oauth import YahooConnectSettings
@@ -214,6 +215,8 @@ async def serve(mcp: FastMCP, settings: RemoteAuthSettings, host: str, port: int
         if mail_tools is None:
             raise ValueError("MCP_YAHOO_MULTI_ACCOUNT needs MCP_MAIL_ENGINE_ENABLED=1")
         lock_to_inbox(mcp, mail_tools)
+    if mail_tools is not None:
+        mcp.custom_route(STATUS_PATH, methods=["GET"])(StatusPage(mail_tools).page)
     ranges = OpenAIRanges(settings.openai_ranges_url)
     on_connected = mail_tools.accounts_changed if mail_tools else None
     app = build_app(mcp, settings, ranges, YahooConnectSettings(), on_connected)

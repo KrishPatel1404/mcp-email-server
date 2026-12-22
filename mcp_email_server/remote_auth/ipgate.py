@@ -18,7 +18,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from mcp_email_server.remote_auth.settings import IPNetwork, RemoteAuthSettings
 
 OPENAI_PATHS = frozenset({"/mcp", "/token", "/revoke"})
-LOGIN_PATHS = frozenset({"/authorize", "/login", "/yahoo/connect", "/yahoo/connect/callback"})
+LOGIN_PATHS = frozenset({"/authorize", "/login", "/yahoo/connect", "/yahoo/connect/callback", "/yahoo/status"})
 PUBLIC_PREFIX = "/.well-known/"
 MAX_RANGES_BYTES = 2 * 1024 * 1024
 MIN_IPV4_PREFIX = 16

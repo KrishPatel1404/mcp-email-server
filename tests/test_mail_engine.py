@@ -6,6 +6,7 @@ import asyncio
 import re
 import stat
 import time
+from bisect import bisect_left, bisect_right
 from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime
 from email import message_from_bytes, policy
@@ -113,6 +114,10 @@ class FakeServer:
         self.down = False
         self.hang_up_next = False
         self.append_reply = "OK"
+        self.full = False  # offers UIDONLY, and hides older mail until it is on, like Yahoo
+        self.short_view = 10_000
+        self.refuse: set[int] = set()  # UIDs the server can't fetch
+        self.drop_after: int | None = None  # hang up after this many more commands
         self.clock = datetime(2026, 12, 1, tzinfo=UTC).timestamp()
 
     def add(self, raw: bytes, folder: str = "Inbox", flags: str = "", at: datetime | None = None) -> int:
@@ -142,11 +147,13 @@ class FakeImap:
     def __init__(self, server: FakeServer) -> None:
         self.server = server
         self.folder = ""
+        self.everything = not server.full
         self.protocol = SimpleNamespace(
-            capabilities={"LIST-STATUS"},
+            capabilities={"LIST-STATUS"} | ({"UIDONLY"} if server.full else set()),
+            _handle_line=lambda line, command: None,
             pending_async_commands={},
             new_tag=lambda: "A1",
-            execute=self._list_status,
+            execute=self._execute,
             state="AUTH",
             transport=None,
             capability=self._capability,
@@ -158,7 +165,19 @@ class FakeImap:
             raise aioimaplib.Abort("gone")
         if self.server.down:
             raise ConnectionResetError
+        if self.server.drop_after is not None:
+            self.server.drop_after -= 1
+            if self.server.drop_after < 0:
+                self.server.drop_after = None
+                raise aioimaplib.Abort("gone")
         self.server.commands.append(command)
+
+    async def _execute(self, command: aioimaplib.Command) -> Any:
+        if command.name == "ENABLE":
+            self._record("ENABLE")
+            self.everything = True
+            return aioimaplib.Response("OK", [])
+        return await self._list_status(command)
 
     async def _list_status(self, command: aioimaplib.Command) -> Any:
         self._record("LIST-STATUS")
@@ -189,19 +208,26 @@ class FakeImap:
     async def select(self, mailbox: str) -> Any:
         raise AssertionError("the engine must never open a folder for writing")
 
-    def _rows(self, wanted: str, items: str, *, by_uid: bool) -> Any:
+    def _rows(self, wanted: str, items: str, *, by_uid: bool) -> Any:  # noqa: C901 - one small IMAP server
         box = self.server.folders[self.folder]
         uids = sorted(box)
+        if not self.everything:
+            uids = uids[-self.server.short_view :]
         chosen: set[int] = set()
         for span in wanted.split(","):
             first, _, last = span.partition(":")
             top = max(uids, default=0) if by_uid else len(uids)
             low, high = int(first), top if last == "*" else int(last or first)
-            chosen.update(u for i, u in enumerate(uids, 1) if low <= (u if by_uid else i) <= high)
+            chosen.update(uids[bisect_left(uids, low) : bisect_right(uids, high)] if by_uid else uids[low - 1 : high])
         lines: list[bytes | bytearray] = []
-        for index, uid in enumerate(uids, 1):
-            if uid not in chosen:
-                continue
+        if page := re.search(r"PARTIAL -1:-(\d+)", items):
+            assert self.server.full
+            chosen = set(sorted(chosen)[-int(page[1]) :])
+        assert "FLAGS" not in items or "HEADER" in items or len(chosen) <= 1000, "the real parser breaks here"
+        if "BODY" in items and chosen & self.server.refuse:
+            return aioimaplib.Response("NO", [b"cannot"])
+        for uid in sorted(chosen):
+            index = bisect_right(uids, uid)
             raw, when, flags = box[uid]
             line = f"{index} FETCH (UID {uid}".encode()
             if "FLAGS" in items:
@@ -249,6 +275,9 @@ class FakeImap:
     async def uid_search(self, *criteria: str, charset: str | None = None) -> Any:
         self._record("SEARCH")
         joined = " ".join(criteria)
+        if joined == "ALL":
+            return aioimaplib.Response("OK", [" ".join(map(str, self.server.folders[self.folder])).encode()])
+        joined = re.sub(r"^RETURN \([^)]*\) ", "", joined)
         groups = re.findall(r"\(([^)]*)\)", joined) or [joined]
         terms = [[t.strip('"').lower() for t in re.findall(r'TEXT ("[^"]*"|\S+)', group)] for group in groups]
         box = self.server.folders[self.folder]

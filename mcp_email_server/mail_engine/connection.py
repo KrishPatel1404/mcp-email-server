@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from collections.abc import Awaitable, Callable
 from contextvars import ContextVar
@@ -24,10 +25,15 @@ from mcp_email_server.emails.classic import (
 T = TypeVar("T")
 # Yahoo drops an idle connection somewhere between 1 and 5 minutes, and a dead one hangs instead of failing.
 MAX_IDLE_SECONDS = 120
+_UIDFETCH = re.compile(rb"^(\* [0-9]+ )UIDFETCH\b", re.IGNORECASE)
 
 
 class MailUnavailableError(RuntimeError):
     """The mail server refused or dropped a request. Safe to show to the client."""
+
+
+class MailRefusedError(MailUnavailableError):
+    """The server answered NO or BAD. The connection itself is fine."""
 
 
 @dataclass
@@ -45,8 +51,18 @@ stats: ContextVar[ImapStats | None] = ContextVar("mail_engine_stats", default=No
 def ok(response: Any, operation: str) -> list[Any]:
     """Return the response lines, or fail without echoing server text."""
     if str(response.result).upper() != "OK":
-        raise MailUnavailableError(f"mail server refused {operation}")
+        raise MailRefusedError(f"mail server refused {operation}")
     return list(response.lines)
+
+
+def read_uidfetch(protocol: Any) -> None:
+    """Let aioimaplib understand RFC 9586 rows (``* 77 UIDFETCH (...)``), which it would silently drop."""
+    handle = protocol._handle_line
+
+    def handle_line(line: bytes, command: Any) -> Any:
+        return handle(line if command is not None else _UIDFETCH.sub(rb"\1FETCH", line, count=1), command)
+
+    protocol._handle_line = handle_line
 
 
 class MailConnection:
@@ -57,6 +73,7 @@ class MailConnection:
         self._imap: Any = None
         self._folder: str | None = None
         self._used = 0.0
+        self.full = False  # the whole folder is visible, not just the newest messages
 
     async def run(self, work: Callable[[Any], Awaitable[T]], *, folder: str | None = None) -> T:
         """Run ``work`` with ``folder`` open. Retries once when a reused connection turns out dead.
@@ -96,7 +113,9 @@ class MailConnection:
                 ok(await imap.examine(_quote_mailbox(folder)), "opening a folder")
                 imap.protocol.state = SELECTED  # aioimaplib only tracks this for SELECT
                 self._folder = folder
-            result = await work(self._imap)
+            # The library's own timeout can miss a reply it failed to parse, which would hold the lock forever.
+            async with asyncio.timeout(self._timeout * 3):
+                result = await work(self._imap)
         except MailUnavailableError:
             raise  # a clean refusal leaves the connection usable
         except BaseException:
@@ -117,6 +136,22 @@ class MailConnection:
             self._folder = None
             await _imap_login(self._imap, server.user_name, server.password.get_secret_value())
             await _send_imap_id(self._imap)
+            await self._show_everything(self._imap)
+
+    async def _show_everything(self, imap: Any) -> None:
+        """Yahoo only shows the newest 10,000 messages of a folder until UIDONLY is on (RFC 9586).
+
+        Failing here must fail the connection: with the short view, older mail would look deleted.
+        """
+        self.full = False
+        protocol = imap.protocol
+        if not any(str(item).upper() == "UIDONLY" for item in protocol.capabilities):
+            return
+        read_uidfetch(protocol)
+        loop = asyncio.get_running_loop()
+        command = aioimaplib.Command("ENABLE", protocol.new_tag(), "UIDONLY", loop=loop, timeout=self._timeout)
+        ok(await protocol.execute(command), "showing the whole mailbox")
+        self.full = True
 
     def drop(self) -> None:
         imap, self._imap, self._folder = self._imap, None, None

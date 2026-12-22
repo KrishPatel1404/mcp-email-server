@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from dataclasses import dataclass, field
+from collections.abc import Iterable
+from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime
 from email.parser import BytesParser
 from email.policy import default
 from email.utils import getaddresses
+from sys import intern
 from typing import Any
 
 from mcp_email_server.mail_engine.structure import Part
@@ -99,7 +101,7 @@ class Attachment:
         return self.extension in extensions or subtype in extensions or self.kind.partition("/")[0] == wanted
 
 
-@dataclass
+@dataclass(slots=True)
 class Mail:
     folder: str
     uid: int
@@ -115,9 +117,19 @@ class Mail:
     automated: bool = False
     content_type: str = ""
     structure: Part | None = None
+    unreadable: bool = False  # its structure could not be read, so don't keep asking
     flags: frozenset[str] = frozenset()
     text: str | None = None  # memory only, never written to disk
     _haystack: dict[str, str] | None = None
+
+    def __post_init__(self) -> None:
+        """The same few senders and types repeat across a mailbox, so keep one copy of each."""
+        self.folder, self.sender, self.content_type = (
+            intern(self.folder),
+            intern(self.sender),
+            intern(self.content_type),
+        )
+        self.to, self.cc = [intern(value) for value in self.to], [intern(value) for value in self.cc]
 
     @classmethod
     def from_fetch(cls, folder: str, uid: int, received: float, size: int, raw_headers: bytes) -> Mail:
@@ -162,8 +174,8 @@ class Mail:
         )
 
     def dump(self) -> dict[str, Any]:
-        skipped = {"folder", "uid", "flags", "text", "structure", "_haystack"}
-        data = {k: v for k, v in vars(self).items() if k not in skipped}
+        data: dict[str, Any] = {name: value for name in _SAVED if (value := getattr(self, name))}
+        data |= {"received": self.received, "size": self.size, "flags": sorted(self.flags)}
         if self.structure is not None:
             data["structure"] = self.structure.dump()
         return data
@@ -171,7 +183,8 @@ class Mail:
     @classmethod
     def load(cls, folder: str, uid: int, data: dict[str, Any]) -> Mail:
         structure = data.pop("structure", None)
-        return cls(folder=folder, uid=uid, structure=Part.load(structure) if structure else None, **data)
+        flags = shared_flags(data.pop("flags", ()))
+        return cls(folder=folder, uid=uid, structure=Part.load(structure) if structure else None, flags=flags, **data)
 
     @property
     def unread(self) -> bool:
@@ -223,6 +236,18 @@ class Mail:
 
     def touch(self) -> None:
         self._haystack = None
+
+
+_SAVED = tuple(
+    item.name for item in fields(Mail) if item.name not in {"folder", "uid", "flags", "text", "structure", "_haystack"}
+)
+_flag_sets: dict[frozenset[str], frozenset[str]] = {}
+
+
+def shared_flags(values: Iterable[str]) -> frozenset[str]:
+    """One object per combination of flags, however many messages have it."""
+    flags = frozenset(values)
+    return _flag_sets.setdefault(flags, flags) if len(_flag_sets) < 1000 else flags
 
 
 def address_of(value: str) -> str:

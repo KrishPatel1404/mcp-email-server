@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 import secrets
 from collections.abc import Iterable, Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from email.header import decode_header, make_header
 from email.message import Message
 from email.utils import collapse_rfc2231_value
@@ -94,7 +94,7 @@ def _parse_list(value: Nested) -> list[Any]:
     return root[0] if root and isinstance(root[0], list) else []
 
 
-@dataclass
+@dataclass(slots=True)
 class Part:
     """One MIME node. ``section`` is the IMAP part number, empty for multipart containers."""
 
@@ -131,7 +131,7 @@ class Part:
         return self.size * 3 // 4 if self.encoding == "base64" else self.size
 
     def dump(self) -> dict[str, Any]:
-        data = {k: v for k, v in vars(self).items() if v and k != "children"}
+        data = {f.name: v for f in fields(self) if (v := getattr(self, f.name)) and f.name != "children"}
         if self.children:
             data["children"] = [child.dump() for child in self.children]
         return data

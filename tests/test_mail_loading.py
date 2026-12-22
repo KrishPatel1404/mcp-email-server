@@ -1,0 +1,466 @@
+"""Fork: loading big mailboxes. Interruptions, bad messages and restarts must never lose or repeat much."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import sqlite3
+import time
+from collections import Counter
+from contextlib import closing
+from pathlib import Path
+from typing import Any
+
+import aioimaplib
+import pytest
+from loguru import logger
+from starlette.applications import Starlette
+from starlette.routing import Route
+from starlette.testclient import TestClient
+
+from mcp_email_server.mail_engine import engine as engine_module
+from mcp_email_server.mail_engine.connection import MailRefusedError, MailUnavailableError, read_uidfetch
+from mcp_email_server.mail_engine.engine import MailEngine
+from mcp_email_server.mail_engine.progress import Progress
+from mcp_email_server.mail_engine.settings import MailEngineSettings
+from mcp_email_server.mail_engine.structure import fetch_rows
+from mcp_email_server.mail_engine.tools import MailTools
+from mcp_email_server.remote_auth.ipgate import classify
+from mcp_email_server.remote_auth.status_page import STATUS_PATH, StatusPage, masked
+from tests.test_mail_engine import ME, PDF, FakeClient, FakeServer, build, quiet_login, run, subjects
+
+__all__ = ["quiet_login"]  # the shared autouse fixture
+
+PLAIN = build("Shop <shop@example.test>", "Weekly offers", "Everything must go")
+WITH_FILE = build("Bank <bank@example.test>", "Statement", files=(PDF,))
+
+
+def big(count: int, *, files_every: int = 50, seen_every: int = 2) -> FakeServer:
+    server = FakeServer()
+    server.full = True
+    server.short_view = min(10_000, count // 3)
+    box = server.folders["Inbox"]
+    for uid in range(1, count + 1):
+        raw = WITH_FILE if uid % files_every == 0 else PLAIN
+        # Gaps in the numbering, like a real mailbox.
+        box[uid * 3] = (raw, server.clock + uid * 60, "\\Seen" if uid % seen_every == 0 else "")
+    return server
+
+
+def engine_for(server: FakeServer, path: Path, **settings: Any) -> MailEngine:
+    chosen = MailEngineSettings(enabled=True, cache_path=str(path / "index.sqlite3"), **settings)
+    return MailEngine("yahoo", lambda: FakeClient(server), chosen, own_addresses=[ME])
+
+
+async def load(engine: MailEngine) -> None:
+    await engine.refresh(max_age=0)
+    await engine._load_folders()
+
+
+def saved(path: Path) -> int:
+    with closing(sqlite3.connect(path / "index.sqlite3")) as db:
+        return db.execute("SELECT count(*) FROM mail").fetchone()[0]
+
+
+def test_fifty_thousand_emails(tmp_path: Path) -> None:
+    server = big(50_000)
+    engine = engine_for(server, tmp_path, warm_bodies=50)
+
+    async def work() -> float:
+        await engine.refresh()
+        assert len(engine.folders["Inbox"].mails) == 200  # usable after the first look
+        assert engine.loading == (200, 50_000)
+        await engine._load_folders()
+        await engine._fill()
+        started = time.perf_counter()
+        engine.expect_changes()
+        await engine.refresh()
+        return time.perf_counter() - started
+
+    run(work)
+    inbox = engine.folders["Inbox"]
+    assert set(inbox.mails) == set(server.folders["Inbox"])
+    assert sum(mail.unread for mail in inbox.mails.values()) == 25_000
+    assert sum(bool(mail.files) for mail in inbox.mails.values()) == 1000
+    assert engine.loading is None and not engine._more
+    assert saved(tmp_path) == 50_000
+
+
+def test_restart_fetches_nothing_again(tmp_path: Path) -> None:
+    server = big(3000)
+    run(lambda: _all(engine_for(server, tmp_path, warm_bodies=0)))
+    server.commands.clear()
+    again = engine_for(server, tmp_path, warm_bodies=0)
+
+    async def work() -> None:
+        await again.refresh()
+        # Known straight away, with the right read state, before the background has looked at the old ones.
+        assert sum(mail.unread for mail in again.folders["Inbox"].mails.values()) == 1500
+        await _all(again)
+
+    run(work)
+    assert len(again.folders["Inbox"].mails) == 3000
+    assert not [c for c in server.commands if "HEADER" in c or "BODYSTRUCTURE" in c]
+
+
+async def _all(engine: MailEngine) -> None:
+    await load(engine)
+    await engine._fill()
+
+
+@pytest.mark.parametrize("after", [3, 9, 14, 20, 31])
+def test_dropped_connection_carries_on(tmp_path: Path, after: int) -> None:
+    """Every reconnect must bring back the full view, or two thirds of the mailbox would look deleted."""
+    server = big(3000)
+    engine = engine_for(server, tmp_path, warm_bodies=0)
+
+    async def work() -> None:
+        await engine.refresh()
+        server.commands.clear()
+        server.drop_after = after
+        await _all(engine)
+
+    run(work)
+    assert server.drop_after is None  # it did hang up
+    assert len(engine.folders["Inbox"].mails) == saved(tmp_path) == 3000
+    assert server.commands.count("ENABLE") == server.commands.count("CONNECT") >= 1
+
+
+def test_outage_keeps_what_was_loaded(tmp_path: Path) -> None:
+    server = big(3000)
+    engine = engine_for(server, tmp_path, warm_bodies=0)
+    done = engine._load_headers
+
+    async def outage(*args: Any) -> None:
+        await done(*args)
+        server.down = len(engine.folders["Inbox"].mails) >= 1500
+
+    async def work() -> int:
+        engine._load_headers = outage  # type: ignore[method-assign]
+        with pytest.raises(MailUnavailableError):
+            await load(engine)
+        kept = saved(tmp_path)
+        assert kept == len(engine.folders["Inbox"].mails) >= 1500
+        server.down = False
+        engine._load_headers = done  # type: ignore[method-assign]
+        await _all(engine)
+        return kept
+
+    run(work)
+    assert len(engine.folders["Inbox"].mails) == 3000
+
+
+def test_short_listing_is_not_mass_deletion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = big(3000)
+    engine = engine_for(server, tmp_path, warm_bodies=0)
+
+    async def work() -> None:
+        await _all(engine)
+        read = engine._read_flags
+
+        async def cut(connection: Any, folder: Any, uids: str) -> Any:
+            flags, whole = await read(connection, folder, uids)
+            return ({}, True) if uids.startswith("1:") and uids != "1:*" else (flags, whole)
+
+        monkeypatch.setattr(engine, "_read_flags", cut)
+        with pytest.raises(MailUnavailableError, match="listed 500 of 3000"):
+            await engine._load(engine.folders["Inbox"])
+
+    run(work)
+    assert len(engine.folders["Inbox"].mails) == saved(tmp_path) == 3000
+
+
+def test_old_changes_are_noticed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Deleting and reading old mail elsewhere is outside the quick check, so the counts have to give it away."""
+    monkeypatch.setattr(engine_module, "RECHECK_SECONDS", -1)
+    server = big(3000)
+    engine = engine_for(server, tmp_path, warm_bodies=0)
+
+    async def work() -> None:
+        await _all(engine)
+        assert not any(map(engine._wants_loading, engine.folders.values()))
+        del server.folders["Inbox"][30]
+        server.set_flags(33, "\\Seen")
+        await load(engine)
+
+    run(work)
+    inbox = engine.folders["Inbox"]
+    assert 30 not in inbox.mails and not inbox.mails[33].unread
+    assert saved(tmp_path) == 2999
+
+
+def test_emptied_folder_and_new_mail(tmp_path: Path) -> None:
+    server = big(900)
+    engine = engine_for(server, tmp_path, warm_bodies=0)
+
+    async def work() -> None:
+        await _all(engine)
+        server.commands.clear()
+        new = server.add(WITH_FILE)
+        await engine.refresh(max_age=0)
+        assert new in engine.folders["Inbox"].mails
+        assert len(server.commands) == 3  # what changed, the newest messages, the new one
+        server.folders["Inbox"].clear()
+        await engine.refresh(max_age=0)
+
+    run(work)
+    assert engine.folders["Inbox"].mails == {}
+    assert saved(tmp_path) == 0
+
+
+def test_bad_emails_are_skipped_and_not_asked_for_again(tmp_path: Path) -> None:
+    server = big(1500, files_every=10)
+    server.refuse = {30, 1500, 1503}  # 30 and 1500 have an attachment, 1503 doesn't
+    engine = engine_for(server, tmp_path, warm_bodies=0)
+
+    async def work() -> None:
+        await _all(engine)
+        server.commands.clear()
+        await _all(engine)
+
+    run(work)
+    inbox = engine.folders["Inbox"]
+    assert inbox.unreadable == {30, 1500, 1503}
+    assert len(inbox.mails) == 1497
+    assert engine.progress.skipped == 3
+    assert not [c for c in server.commands if "BODY" in c]
+
+
+def test_unreadable_structure_is_remembered(tmp_path: Path) -> None:
+    server = big(100, files_every=10)
+    engine = engine_for(server, tmp_path, warm_bodies=0)
+
+    async def work() -> None:
+        await load(engine)
+        server.refuse = {30}
+        await engine._fill()
+
+    run(work)
+    assert engine.folders["Inbox"].mails[30].unreadable
+    assert sum(bool(mail.files) for mail in engine.folders["Inbox"].mails.values()) == 9
+    again = engine_for(server, tmp_path, warm_bodies=0)
+    server.commands.clear()
+    run(lambda: _all(again))
+    assert not [c for c in server.commands if "BODYSTRUCTURE" in c]
+
+
+def test_server_refusing_everything_marks_nothing_as_bad(tmp_path: Path) -> None:
+    server = big(300, files_every=3)
+    engine = engine_for(server, tmp_path, warm_bodies=0)
+
+    async def work() -> None:
+        await load(engine)
+        server.refuse = set(server.folders["Inbox"])
+        with pytest.raises(MailRefusedError):
+            await engine._fill()
+
+    run(work)
+    assert not any(mail.unreadable for mail in engine.folders["Inbox"].mails.values())
+
+
+def test_limited_server_falls_back_to_one_listing(tmp_path: Path) -> None:
+    server = big(2500)
+    server.full = False
+    engine = engine_for(server, tmp_path, warm_bodies=0)
+    run(lambda: _all(engine))
+    assert len(engine.folders["Inbox"].mails) == 2500
+    assert "ENABLE" not in server.commands
+
+
+def test_limit_setting(tmp_path: Path) -> None:
+    server = big(3000)
+    engine = engine_for(server, tmp_path, warm_bodies=0, max_messages=1000)
+    run(lambda: _all(engine))
+    assert sorted(engine.folders["Inbox"].mails)[0] == 2001 * 3
+    assert engine.loading_note() is None
+
+
+def test_no_disk_is_not_fatal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = big(700)
+    engine = engine_for(server, tmp_path, warm_bodies=0)
+
+    def full(*_: Any) -> None:
+        raise sqlite3.OperationalError("database or disk is full")
+
+    monkeypatch.setattr(engine._store, "save", full)
+    run(lambda: _all(engine))
+    assert len(engine.folders["Inbox"].mails) == 700
+
+
+def test_tools_answer_while_loading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = big(6000)
+    engine = engine_for(server, tmp_path, warm_bodies=20)
+    tools = MailTools(engine.settings)
+    monkeypatch.setattr(tools, "account_names", lambda: ["yahoo"])
+    tools._engines["yahoo"] = engine
+
+    async def work() -> tuple[Any, Any, Any]:
+        early = await tools.list_emails_metadata(page_size=3)
+        overview = await tools.list_mailboxes()
+        task = asyncio.create_task(engine.run_forever())
+        slowest = 0.0
+        while not engine.progress.finished:
+            started = time.perf_counter()
+            await tools.list_emails_metadata(page_size=1)
+            slowest = max(slowest, time.perf_counter() - started)
+            await asyncio.sleep(0.02)
+        assert slowest < 2
+        task.cancel()
+        return early, overview, await tools.list_emails_metadata(from_address="bank", page_size=1)
+
+    early, overview, late = run(work)
+    assert len(subjects(early)) == 3
+    assert "Older emails are still loading (200 of 6,000 so far)" in early["notes"][0]
+    assert overview["folders"][0] == {"name": "inbox", "total": 6000, "unread": 3000}
+    assert overview["notes"]
+    assert late["total"] == 120
+    assert "notes" not in late
+
+
+def test_background_recovers_and_reports(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = big(2000)
+    engine = engine_for(server, tmp_path, warm_bodies=10)
+    waits: list[float] = []
+    fail = engine.progress.fail
+
+    def quick(error: str, retry_in: float) -> None:
+        waits.append(retry_in)
+        fail(error, 0.01)
+        server.down = len(waits) < 3
+
+    monkeypatch.setattr(engine.progress, "fail", quick)
+    lines: list[str] = []
+    sink = logger.add(lines.append, level="INFO")
+    real = asyncio.timeout
+    monkeypatch.setattr(engine_module.asyncio, "timeout", lambda delay: real(min(delay, 0.02)))
+    server.down = True
+
+    async def work() -> None:
+        task = asyncio.create_task(engine.run_forever())
+        async with real(20):
+            while not engine.progress.finished:
+                await asyncio.sleep(0.01)
+        task.cancel()
+
+    try:
+        run(work)
+    finally:
+        logger.remove(sink)
+    text = "".join(lines)
+    assert waits[:3] == [15, 30, 60]
+    assert "failed (mail server connection failed" in text
+    assert "account=yahoo step='email list'" in text and "finished, 2000 emails, 0 skipped" in text
+    assert "example.test" not in text and "Statement" not in text
+    assert engine.progress.error == ""
+
+
+def test_common_word_search_says_it_is_partial(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    server = big(60)
+    monkeypatch.setattr("mcp_email_server.mail_engine.search.SEARCH_LIMIT", 40)
+    engine = engine_for(server, tmp_path, warm_bodies=0)
+    tools = MailTools(engine.settings)
+    monkeypatch.setattr(tools, "account_names", lambda: ["yahoo"])
+    tools._engines["yahoo"] = engine
+    searched: list[str] = []
+    monkeypatch.setattr("tests.test_mail_engine.FakeImap._record", lambda self, c: searched.append(c))
+
+    async def work() -> Any:
+        await _all(engine)
+        return await tools.list_emails_metadata(query="everything", since="2026-12-01", before="2027-01-01")
+
+    result = run(work)
+    assert result["total"] == 59
+    assert any("Very common words" in note for note in result["notes"])
+
+
+def test_draft_in_full_mode_is_saved_once(tmp_path: Path) -> None:
+    server = big(50)
+    engine = engine_for(server, tmp_path)
+
+    async def work() -> None:
+        await load(engine)
+        await engine.write_connection.run(lambda imap: imap.append(PLAIN, '"Draft"', "(\\Draft)"))
+        await engine.refresh(max_age=0)
+
+    run(work)
+    assert server.commands.count("APPEND") == 1
+    assert len(engine.folders["Draft"].mails) == 1
+
+
+# The real parser, fed the bytes Yahoo sends
+
+
+def protocol_with(name: str) -> tuple[aioimaplib.IMAP4ClientProtocol, aioimaplib.Command]:
+    protocol = aioimaplib.IMAP4ClientProtocol(None)
+    protocol.state = aioimaplib.aioimaplib.SELECTED
+    read_uidfetch(protocol)
+    command = aioimaplib.Command(name, "ABCD1", prefix="UID", loop=asyncio.get_running_loop())
+    protocol.pending_sync_command = None
+    protocol.pending_async_commands[name] = command
+    return protocol, command
+
+
+@pytest.mark.parametrize("piece", [7, 1000, 1 << 20])
+def test_uidfetch_rows_reach_us(piece: int) -> None:
+    async def work() -> None:
+        protocol, command = protocol_with("FETCH")
+        header = b"Subject: * 5 UIDFETCH (FLAGS ())\r\n\r\n"
+        sent = b"".join(
+            b"* %d UIDFETCH (FLAGS (\\Seen $NotJunk) UID %d BODY[HEADER] {%d}\r\n%s)\r\n"
+            % (uid, uid, len(header), header)
+            for uid in range(700, 900)
+        )
+        for start in range(0, len(sent), piece):
+            protocol.data_received(sent[start : start + piece])
+        rows = list(fetch_rows(command.response.lines))
+        assert [row[b"UID"] for row in rows] == [str(uid).encode() for uid in range(700, 900)]
+        assert all(row[b"BODY[HEADER]"] == header for row in rows)
+        command.close(b"", "OK")
+
+    asyncio.run(work())
+
+
+def test_a_full_page_of_flags_fits_the_parser() -> None:
+    async def work() -> None:
+        protocol, command = protocol_with("FETCH")
+        rows = (b"* %d UIDFETCH (FLAGS ($NotJunk) UID %d)\r\n" % (uid, uid) for uid in range(engine_module.ROW_CHUNK))
+        protocol.data_received(b"".join(rows))
+        assert len(command.response.lines) == engine_module.ROW_CHUNK
+        command.close(b"", "OK")
+
+    asyncio.run(work())
+
+
+# The status page
+
+
+def test_status_page_shows_progress_and_no_addresses() -> None:
+    running, finished = Progress("yahoo"), Progress("inbox-abc")
+    running.begin("email list", 48_000)
+    running._started -= 60
+    running.advance(12_000)
+    running.fail("<b>broken</b>", 30)
+    running.skipped = 2
+    finished.finish()
+
+    class Tools(MailTools):
+        def status(self) -> list[tuple[str, Progress, int]]:
+            return [("somebody@example.test", running, 12_000), (ME, finished, 274)]
+
+    page = StatusPage(Tools(MailEngineSettings(enabled=True)))
+    with TestClient(Starlette(routes=[Route(STATUS_PATH, page.page)])) as http:
+        response = http.get(STATUS_PATH)
+    text = response.text
+    assert "Email list: 12,000 of 48,000 (25%), about 3m left" in text
+    assert "Up to date, 274 emails" in text
+    assert "&lt;b&gt;broken&lt;/b&gt;. Trying again in" in text
+    assert "2 emails could not be read" in text
+    assert "somebody" not in text and "so***@example.test" in text
+    assert response.headers["cache-control"] == "no-store"
+    assert classify(STATUS_PATH) == "login"  # home and Tailscale only
+    assert masked("a@b.test") == "a***@b.test"
+
+
+def test_progress_counts() -> None:
+    assert Counter([Progress("x").percent, Progress("x", done=5, total=5).percent]) == {0: 1, 99: 1}
+    assert re.fullmatch(r"\d+s", "30s")
