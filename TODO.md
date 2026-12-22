@@ -1,8 +1,8 @@
 # TODO
 
-Updated 2026-12-22. Live with reads and drafts, running code from `1bab09b`. Yahoo sign-in and speed are done.
+Updated 2026-12-22. Live with reads and drafts, running code from `8cb54cc`. Yahoo sign-in and speed are done.
 
-**Next up:** load the two big inboxes in full (section 3), then attachments (section 4). Final checks and security run once, at the very end.
+**Next up:** attachments (section 4). Final checks and security run once, at the very end.
 
 ## 1. Final verification and security testing
 
@@ -55,7 +55,8 @@ Live since 2026-12-22 with one inbox. See "Several inboxes" in `REMOTE_AUTH.md`.
 - [x] Connect two more inboxes to Yahoo (2026-12-22)
 - [ ] Check each one's ChatGPT account opens the right inbox
 - [x] Load whole mailboxes in the background, with progress at `/yahoo/status`. Trialled on both big inboxes (about 98,000 emails with every folder): all found, unread counts match, nothing fetched twice after a restart, searches 3.6 s at most while loading, 336 MB of memory at peak
-- [ ] Full load on the live server
+- [x] Full load on the live server (2026-12-22). Every folder's total and unread count matches Yahoo in all three inboxes
+- [x] `/yahoo/connect` and `/yahoo/status` off unless `MCP_YAHOO_PAGES=1`
 - [ ] Measure memory and speed with three inboxes
 
 ## 4. Attachments in ChatGPT
