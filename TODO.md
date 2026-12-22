@@ -41,7 +41,9 @@ Built as the mail engine (`mail_engine/`, see `REMOTE_AUTH.md`), live since 2026
 
 One hosted server handles different accounts for different ChatGPT connections.
 
-- [ ] Decide who the accounts are for (blocks the rest)
+Parked until Krish says go (2026-12-22).
+
+- [x] Decide who the accounts are for: all Krish's own. One ChatGPT user links to one Yahoo inbox, chosen once when connecting. After that every call goes straight to that inbox, with no listing or picking accounts
 - [ ] Each connection logs in to one account
 - [ ] Limit every tool and resource to that account
 - [ ] Per-account XOAUTH2 settings and token manager (token files are already per account)
