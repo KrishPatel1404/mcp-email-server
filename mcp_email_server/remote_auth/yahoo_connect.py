@@ -17,6 +17,7 @@ from __future__ import annotations
 import html
 import secrets
 import time
+import urllib.parse
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -147,12 +148,27 @@ class YahooConnect:
             del self._flows[key]
 
     def _same_origin_post(self, request: Request) -> bool:
-        """Reject cross-site form posts. Browsers always send Origin on POST."""
-        origin = request.headers.get("origin")
-        if origin is not None and origin.rstrip("/").casefold() != self.settings.base_url.casefold():
-            return False
+        """Reject cross-site form posts. Browsers always send Origin on POST.
+
+        Accept the Origin host when it matches the configured public host or the Host the
+        request actually arrived with, so opening the page via another home/Tailscale name
+        still works. A cross-site form keeps its own Origin and is refused.
+        """
         site = request.headers.get("sec-fetch-site")
-        return not (site is not None and site.casefold() not in {"same-origin", "none"})
+        if site is not None and site.casefold() not in {"same-origin", "none"}:
+            logger.info("Yahoo connect: rejected POST (sec-fetch-site {})", site[:32])
+            return False
+        origin = request.headers.get("origin")
+        if origin is None:
+            return True
+        parsed = urllib.parse.urlparse(origin.strip())
+        origin_host = parsed.netloc.casefold() if parsed.scheme in {"http", "https"} else ""
+        public_host = urllib.parse.urlparse(self.settings.base_url).netloc.casefold()
+        request_host = request.headers.get("host", "").casefold()
+        if not origin_host or (origin_host != public_host and origin_host != request_host):
+            logger.info("Yahoo connect: rejected POST (origin host {})", (origin_host or "invalid")[:64])
+            return False
+        return True
 
     # ---- pages -----------------------------------------------------------
     def _password_page(self) -> HTMLResponse:
