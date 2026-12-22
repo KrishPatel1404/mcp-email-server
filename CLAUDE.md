@@ -63,7 +63,7 @@ ChatGPT custom MCP only supports OAuth (authorization code + PKCE S256) or no au
 
 ## Fork status (2026-12-22)
 
-Live and read-only, running code from `52ac9ed`. Yahoo is connected through `/yahoo/connect`. `TODO.md` is the task list: what's done, what's left, in order. Update it when something changes.
+Live and read-only, running code from `a3fe524`. Yahoo is connected through `/yahoo/connect`. `TODO.md` is the task list: what's done, what's left, in order. Update it when something changes.
 
 The original 4-step plan is done:
 
@@ -76,7 +76,7 @@ Added since: the Yahoo connect page, per-account token files and write tool hidi
 
 - **CI gap:** `fork-image.yml` only tests `test_remote_auth.py`, `test_xoauth2.py` and `test_cli.py`. The Yahoo connect and read-only catalog tests don't run before an image is pushed, so run the fork tests locally first.
 - **A push to `main` that touches `mcp_email_server/**` builds and pushes `latest`.** Deploying is a separate manual step on the server.
-- **Every container restart logs ChatGPT out** (its tokens are in memory). The Yahoo token is on disk and survives.
+- **Every container restart logs ChatGPT out** (its tokens are in memory). The Yahoo token and the mail index (`db.sqlite3`) are on disk in `/data` and survive.
 
 ## Fork: Yahoo IMAP via OAuth2
 

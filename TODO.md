@@ -1,8 +1,8 @@
 # TODO
 
-Updated 2026-12-22. Live and read-only, running code from `52ac9ed`. Yahoo is connected through the new page.
+Updated 2026-12-22. Live and read-only, running code from `a3fe524`. Yahoo is connected through the new page.
 
-**Next up:** deploy the two fixes below, then speed (section 2). Krish does the final checks (section 1) at the end.
+**Next up:** speed (section 2). Krish does the final checks (section 1) at the end.
 
 ## 1. Final verification and security testing
 
@@ -11,15 +11,12 @@ Krish does these by hand:
 - [ ] ChatGPT on the phone: list 5 emails
 - [ ] `/yahoo/connect` on mobile data with Tailscale off gives 403
 - [ ] Delete leftover local token files (the benchmark scripts read one and need the new token now)
-
-Built, waiting to be pushed and deployed:
-
-- [ ] Deploy the reconnect message fix (built and tested 2026-12-22)
-- [ ] Set `MCP_EMAIL_SERVER_CONFIG_PATH=/data/config.toml` on the server so the mail index survives restarts, then restart twice and time the first list
+- [ ] Reconnect the ChatGPT plugin (the 2026-12-22 deploy logged it out)
 
 ## 2. Speed
 
 Baseline (2026-12-22, run locally, about 250 emails): list 5 = 5.4 s, read 1 = 4.0 s, read 5 = 19.1 s. Nearly all of it is IMAP.
+On the server (2026-12-22, inside the container): first list with no index = 31.6 s, first list after a restart = 6.9 s now that the index is kept, repeat list = about 6 s.
 Target (estimate): about 1 s, 1 s and 2 s.
 
 - [ ] Skip the account step: ChatGPT takes a while to list and choose the account before it gets any mail. Make it 1 account per ChatGPT plugin and auto-select it, so there's no listing or choosing (ties into section 3)
@@ -78,3 +75,5 @@ One hosted server handles different accounts for different ChatGPT connections.
 - [x] Hide 13 write tools when no mutations are granted
 - [x] Fix the token refresh lock that could freeze the server
 - [x] Baseline timing, speed plan and multi-account plan
+- [x] Show the "reconnect Yahoo" message in ChatGPT and log token failures (`a3fe524`)
+- [x] Keep the mail index across restarts (`/data`)
