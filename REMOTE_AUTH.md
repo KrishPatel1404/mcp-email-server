@@ -14,9 +14,37 @@ Code: `mcp_email_server/remote_auth/`. Tests: `tests/test_remote_auth.py`.
 | `/.well-known/oauth-authorization-server` | anyone | OAuth discovery |
 | `/.well-known/oauth-protected-resource/mcp` | anyone | Resource discovery (linked from the 401) |
 | `/authorize`, `/login` | `MCP_REMOTE_LOGIN_ALLOWED_CIDRS` | Owner signs in once in a browser |
+| `/yahoo/connect`, `/yahoo/connect/callback` | `MCP_REMOTE_LOGIN_ALLOWED_CIDRS` | Connect or reconnect the Yahoo mailbox (owner password, then paste the Yahoo redirect URL) |
 | `/token` | OpenAI IPs | ChatGPT swaps the code / refresh token |
 | `/mcp` | OpenAI IPs + a valid bearer token | MCP calls |
 | anything else | nobody (404) | |
+
+## Yahoo connect page
+
+With `MCP_YAHOO_ENABLED=1`, open `https://<your host>/yahoo/connect` from LAN or Tailscale:
+
+1. Enter the owner password (same password and lockout as `/login`).
+2. Open the Yahoo sign-in link, approve access.
+3. Yahoo redirects to `http://127.0.0.1/?code=...`, which does not load. Paste that full URL back.
+4. The server checks `state`, swaps the code for tokens, proves an IMAP XOAUTH2 login for the configured mailbox, then saves the refresh token to `<MCP_YAHOO_TOKEN_DIR>/<account>.json` (0600). Nothing is saved if any step fails.
+
+The token file is the source of truth after the first connect; `MCP_XOAUTH2_REFRESH_TOKEN` only seeds a first start when no file exists. Reconnecting replaces the old token; the next mail request uses it without a restart. Rotated refresh tokens are written back to the same file.
+
+Only the Yahoo mail scope is requested (`MCP_YAHOO_SCOPE`, default `mail-w`; `mail-r` also allowed). Calendar and contacts scopes are refused. Yahoo has no read-only mail scope, so read-only access is enforced by this server: with no mutation grants, write tools (`send_email`, `delete_emails`, `move_emails`, `download_attachment`, `email_command`, ...) are hidden from the advertised catalog at startup.
+
+### Yahoo settings
+
+| Variable | Required | Default | Notes |
+|---|---|---|---|
+| `MCP_YAHOO_ENABLED` | to use the page | off | `1` turns on the connect page and the token file store |
+| `MCP_YAHOO_CLIENT_ID` | yes | | Yahoo OAuth client ID |
+| `MCP_YAHOO_REDIRECT_URI` | no | `http://127.0.0.1` | Must be accepted by Yahoo for that client |
+| `MCP_YAHOO_SCOPE` | no | `mail-w` | Only `mail-w` / `mail-r` accepted |
+| `MCP_YAHOO_TOKEN_DIR` | no | `/data/yahoo` | Files are named after `MCP_EMAIL_SERVER_ACCOUNT_NAME` |
+| `MCP_YAHOO_AUTH_ENDPOINT` / `_TOKEN_ENDPOINT` | no | Yahoo endpoints | Must be https |
+| `MCP_YAHOO_FLOW_TTL_SECONDS` | no | `600` | How long the connect page stays valid |
+
+The existing `MCP_XOAUTH2_*` settings stay: `MCP_XOAUTH2_ENABLED=1` and `MCP_XOAUTH2_USER` still decide which IMAP login uses XOAUTH2.
 
 ## Settings
 

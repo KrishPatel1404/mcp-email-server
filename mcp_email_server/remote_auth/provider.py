@@ -16,6 +16,7 @@ import secrets
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import Literal
 
 from mcp.server.auth.provider import (
     AccessToken,
@@ -39,7 +40,9 @@ MAX_PENDING_LOGINS = 100
 PURGE_INTERVAL_SECONDS = 30
 SECURITY_HEADERS = {
     "Cache-Control": "no-store",
-    "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+    "Content-Security-Policy": (
+        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
+    ),
     "Referrer-Policy": "no-referrer",
     "X-Content-Type-Options": "nosniff",
     "X-Frame-Options": "DENY",
@@ -224,6 +227,22 @@ class OwnerOAuthProvider:
     def _locked(self) -> bool:
         return self.lockout.locked_until > self._now()
 
+    def lockout_active(self) -> bool:
+        return self._locked()
+
+    def check_owner_password(self, password: str) -> Literal["ok", "wrong", "locked"]:
+        """Check the owner password and update the shared lockout. No awaits inside."""
+        if self._locked():
+            return "locked"
+        if not _same(password, self.settings.owner_password.get_secret_value()):
+            self.lockout.failures += 1
+            if self.lockout.failures >= self.settings.lockout_attempts:
+                self.lockout = Lockout(failures=0, locked_until=self._now() + self.settings.lockout_seconds)
+                return "locked"
+            return "wrong"
+        self.lockout = Lockout()
+        return "ok"
+
     def _pending(self, login_id: str) -> PendingLogin | None:
         pending = self.store.pending.get(login_id)
         if pending is None or pending.expires_at <= self._now():
@@ -263,18 +282,16 @@ class OwnerOAuthProvider:
         if pending is None:
             return self._page("<p>This sign-in link has expired. Start again from ChatGPT.</p>", 400)
 
-        if not _same(password, self.settings.owner_password.get_secret_value()):
-            self.lockout.failures += 1
-            if self.lockout.failures >= self.settings.lockout_attempts:
-                self.lockout = Lockout(failures=0, locked_until=self._now() + self.settings.lockout_seconds)
-                return self._page("<p>Too many wrong passwords. Try again later.</p>", 429)
+        result = self.check_owner_password(password)
+        if result == "locked":
+            return self._page("<p>Too many wrong passwords. Try again later.</p>", 429)
+        if result == "wrong":
             return self._page(
                 "<p>Wrong password.</p>"
                 f"<p><a href='{LOGIN_PATH}?id={html.escape(login_id, quote=True)}'>Try again</a></p>",
                 401,
             )
 
-        self.lockout = Lockout()
         del self.store.pending[login_id]
         params = pending.params
         code = secrets.token_urlsafe(32)

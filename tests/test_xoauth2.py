@@ -295,3 +295,181 @@ def test_disabled_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     xoauth2.reset_for_tests()
     assert not xoauth2.applies_to(USER)
     xoauth2.reset_for_tests()
+
+
+# ---- fork: disk store mode + refresh lock ---------------------------------------
+
+
+def test_stored_refresh_token_mode_rotates_via_callback() -> None:
+    saved: list[str] = []
+    endpoint = FakeEndpoint([{"access_token": "a1", "refresh_token": "new-refresh"}])
+    settings = make(refresh_token="")
+    manager = TokenManager(
+        settings,
+        fetch=endpoint,
+        stored_refresh_token="stored-refresh",
+        on_refresh_token=saved.append,
+    )
+    assert manager._refresh_token == "stored-refresh"  # noqa: S105
+    assert anyio.run(manager.access_token) == "a1"
+    assert saved == ["new-refresh"]
+    assert manager._refresh_token == "new-refresh"  # noqa: S105
+
+
+def test_stored_mode_save_failure_keeps_token_in_memory() -> None:
+    def boom(_token: str) -> None:
+        raise OSError("disk full")
+
+    endpoint = FakeEndpoint([{"access_token": "a1", "refresh_token": "new-refresh"}])
+    manager = TokenManager(
+        make(refresh_token=""),
+        fetch=endpoint,
+        stored_refresh_token="stored-refresh",
+        on_refresh_token=boom,
+    )
+    assert anyio.run(manager.access_token) == "a1"
+    assert manager._refresh_token == "new-refresh"  # noqa: S105
+
+
+def test_manager_prefers_stored_record_and_reload_clears(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mcp_email_server import yahoo_tokens
+
+    for key in list(os_environ_keys()):
+        if key.startswith(("MCP_XOAUTH2_", "MCP_YAHOO_", "MCP_EMAIL_SERVER_ACCOUNT_NAME")):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("MCP_XOAUTH2_ENABLED", "1")
+    monkeypatch.setenv("MCP_XOAUTH2_USER", USER)
+    monkeypatch.setenv("MCP_XOAUTH2_CLIENT_ID", "env-client-id")
+    monkeypatch.setenv("MCP_XOAUTH2_REFRESH_TOKEN", "")
+    monkeypatch.setenv("MCP_YAHOO_ENABLED", "1")
+    monkeypatch.setenv("MCP_YAHOO_CLIENT_ID", "store-client-id")
+    monkeypatch.setenv("MCP_YAHOO_TOKEN_DIR", str(tmp_path))
+    xoauth2.reset_for_tests()
+    try:
+        record = yahoo_tokens.new_record(
+            user=USER,
+            client_id="store-client-id",
+            redirect_uri="http://127.0.0.1",
+            token_endpoint="https://api.login.yahoo.com/oauth2/get_token",
+            scope="mail-w",
+            refresh_token="stored-refresh",
+            now=1.0,
+        )
+        yahoo_tokens.save(tmp_path, yahoo_tokens.current_account_name(), record)
+        manager = xoauth2.manager()
+        assert manager._stored_mode
+        assert manager._refresh_token == "stored-refresh"  # noqa: S105  # noqa: S105
+        assert manager.settings.client_id == "store-client-id"
+        assert manager.settings.redirect_uri == "http://127.0.0.1"
+        assert manager._on_refresh_token is not None
+        xoauth2.reload()
+        assert xoauth2._manager is None
+    finally:
+        xoauth2.reset_for_tests()
+
+
+def test_manager_ignores_record_for_other_user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from mcp_email_server import yahoo_tokens
+
+    for key in list(os_environ_keys()):
+        if key.startswith(("MCP_XOAUTH2_", "MCP_YAHOO_", "MCP_EMAIL_SERVER_ACCOUNT_NAME")):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("MCP_XOAUTH2_ENABLED", "1")
+    monkeypatch.setenv("MCP_XOAUTH2_USER", USER)
+    monkeypatch.setenv("MCP_XOAUTH2_CLIENT_ID", "fake-client-id")
+    monkeypatch.setenv("MCP_XOAUTH2_REFRESH_TOKEN", REFRESH)
+    monkeypatch.setenv("MCP_YAHOO_ENABLED", "1")
+    monkeypatch.setenv("MCP_YAHOO_CLIENT_ID", "fake-yahoo-client")
+    monkeypatch.setenv("MCP_YAHOO_TOKEN_DIR", str(tmp_path))
+    xoauth2.reset_for_tests()
+    try:
+        record = yahoo_tokens.new_record(
+            user="other@example.test",
+            client_id="fake-yahoo-client",
+            redirect_uri="http://127.0.0.1",
+            token_endpoint="https://api.login.yahoo.com/oauth2/get_token",
+            scope="mail-w",
+            refresh_token="other-refresh",
+            now=1.0,
+        )
+        yahoo_tokens.save(tmp_path, yahoo_tokens.current_account_name(), record)
+        manager = xoauth2.manager()
+        assert not manager._stored_mode
+        assert manager._refresh_token == REFRESH
+    finally:
+        xoauth2.reset_for_tests()
+
+
+def os_environ_keys() -> list[str]:
+    import os
+
+    return list(os.environ)
+
+
+def test_slow_refresh_does_not_block_event_loop() -> None:
+    import json as json_module
+    import time as time_module
+
+    def slow(url: str, body: bytes, headers: dict[str, str]) -> bytes:
+        time_module.sleep(0.3)
+        return json_module.dumps({"access_token": "a1"}).encode()
+
+    manager = TokenManager(make(), fetch=slow)
+    ticks = 0
+    results: list[str] = []
+
+    async def call() -> None:
+        results.append(await manager.access_token())
+
+    async def ticker() -> None:
+        nonlocal ticks
+        for _ in range(6):
+            await anyio.sleep(0.05)
+            ticks += 1
+
+    async def main() -> None:
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(call)
+            await anyio.sleep(0.02)
+            tg.start_soon(call)
+            await anyio.sleep(0.02)
+            tg.start_soon(ticker)
+
+    started = time_module.perf_counter()
+    anyio.run(main)
+    elapsed = time_module.perf_counter() - started
+    assert results == ["a1", "a1"]
+    assert ticks >= 4
+    assert elapsed < 1.0
+
+
+def test_revoked_refresh_token_tells_owner_to_reconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+    xoauth2.reset_for_tests()
+    monkeypatch.setattr(xoauth2, "_settings", make())
+    monkeypatch.setattr(
+        xoauth2,
+        "_manager",
+        TokenManager(make(), fetch=FakeEndpoint([{"error": "invalid_grant"}])),
+    )
+    imap = FakeImap()
+    with pytest.raises(ImapAuthenticationError) as info:
+        anyio.run(_imap_login, imap, USER, "x")
+    assert "invalid_grant" in str(info.value)
+    assert "/yahoo/connect" in str(info.value)
+    assert imap.calls == []
+    xoauth2.reset_for_tests()
+
+
+def test_other_refresh_errors_do_not_mention_reconnect(monkeypatch: pytest.MonkeyPatch) -> None:
+    xoauth2.reset_for_tests()
+    monkeypatch.setattr(xoauth2, "_settings", make())
+    monkeypatch.setattr(
+        xoauth2,
+        "_manager",
+        TokenManager(make(), fetch=FakeEndpoint([{"error": "temporarily_unavailable"}])),
+    )
+    imap = FakeImap()
+    with pytest.raises(ImapAuthenticationError) as info:
+        anyio.run(_imap_login, imap, USER, "x")
+    assert "/yahoo/connect" not in str(info.value)
+    xoauth2.reset_for_tests()

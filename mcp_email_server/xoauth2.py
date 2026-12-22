@@ -27,6 +27,8 @@ from loguru import logger
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from mcp_email_server import yahoo_oauth, yahoo_tokens
+
 YAHOO_TOKEN_ENDPOINT = "https://api.login.yahoo.com/oauth2/get_token"  # noqa: S105
 MAX_TOKEN_RESPONSE_BYTES = 64 * 1024
 FAILURE_BACKOFF_SECONDS = 120
@@ -103,28 +105,48 @@ def _post(url: str, body: bytes, headers: dict[str, str]) -> bytes:
 
 
 class TokenManager:
-    def __init__(self, settings: XOAuth2Settings, fetch: Fetch = _post, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        settings: XOAuth2Settings,
+        fetch: Fetch = _post,
+        clock: Callable[[], float] = time.time,
+        *,
+        stored_refresh_token: str = "",
+        on_refresh_token: Callable[[str], None] | None = None,
+    ) -> None:
         if not settings.client_id:
             raise XOAuth2Error("MCP_XOAUTH2_CLIENT_ID is required")
         self.settings = settings
         self._fetch = fetch
         self._clock = clock
         # A threading lock works no matter which event loop or worker thread calls in.
+        # It only guards the refresh itself, which always runs in a worker thread.
         self._lock = threading.Lock()
         self._access_token: str | None = None
         self._expires_at = 0.0
         self._failed_until = 0.0
         self._margin = float(settings.refresh_margin_seconds)
         self._last_error = ""
+        self._on_refresh_token = on_refresh_token
+        self._stored_mode = bool(stored_refresh_token)
         self._env_fingerprint = _fingerprint(settings.refresh_token.get_secret_value())
-        self._refresh_token = self._load_refresh_token()
+        self._refresh_token = stored_refresh_token or self._load_refresh_token()
         if not self._refresh_token:
-            raise XOAuth2Error("no refresh token (set MCP_XOAUTH2_REFRESH_TOKEN)")
-        if settings.token_endpoint == YAHOO_TOKEN_ENDPOINT and not settings.client_secret.get_secret_value():
+            raise XOAuth2Error("no refresh token (set MCP_XOAUTH2_REFRESH_TOKEN or connect Yahoo in the browser)")
+        if (
+            not self._stored_mode
+            and settings.token_endpoint == YAHOO_TOKEN_ENDPOINT
+            and not settings.client_secret.get_secret_value()
+        ):
             logger.warning("XOAUTH2: no client secret set; Yahoo normally requires it to refresh tokens")
-        state = self._state_file()
-        if state is not None and not os.access(state.parent if state.parent.exists() else state.parent.parent, os.W_OK):
-            logger.warning("XOAUTH2: state directory is not writable; a rotated refresh token would be lost on restart")
+        if not self._stored_mode:
+            state = self._state_file()
+            if state is not None and not os.access(
+                state.parent if state.parent.exists() else state.parent.parent, os.W_OK
+            ):
+                logger.warning(
+                    "XOAUTH2: state directory is not writable; a rotated refresh token would be lost on restart"
+                )
 
     # ---- refresh token persistence -----------------------------------------
     def _state_file(self) -> Path | None:
@@ -144,6 +166,14 @@ class TokenManager:
         return self.settings.refresh_token.get_secret_value()
 
     def _save_refresh_token(self, token: str) -> None:
+        if self._on_refresh_token is not None:
+            try:
+                self._on_refresh_token(token)
+            except Exception as exc:
+                logger.warning(
+                    "XOAUTH2: could not save rotated refresh token ({}); kept in memory only", type(exc).__name__
+                )
+            return
         state = self._state_file()
         if state is None:
             logger.warning("XOAUTH2 provider rotated the refresh token but MCP_XOAUTH2_STATE_PATH is unset")
@@ -169,9 +199,9 @@ class TokenManager:
 
     # ---- access tokens -----------------------------------------------------
     def invalidate(self) -> None:
-        with self._lock:
-            self._access_token = None
-            self._expires_at = 0.0
+        # Plain assignment: never wait on the refresh lock from the event loop thread.
+        self._access_token = None
+        self._expires_at = 0.0
 
     def _request(self) -> tuple[bytes, dict[str, str]]:
         form = {
@@ -194,9 +224,9 @@ class TokenManager:
         return now < self._expires_at - self._margin
 
     async def access_token(self) -> str:
-        with self._lock:
-            if self._fresh(self._clock()):
-                return self._access_token  # type: ignore[return-value]
+        if self._fresh(self._clock()):
+            return self._access_token  # type: ignore[return-value]
+        # The blocking refresh (and its lock) stays off the event loop thread.
         return await anyio.to_thread.run_sync(self._refresh_blocking)
 
     def _refresh_blocking(self) -> str:
@@ -267,11 +297,55 @@ def applies_to(user_name: str) -> bool:
     return current.enabled and bool(current.user) and user_name.casefold() == current.user.casefold()
 
 
+def _store_settings() -> yahoo_oauth.YahooConnectSettings | None:
+    try:
+        current = yahoo_oauth.YahooConnectSettings()
+    except Exception:
+        return None
+    return current if current.enabled else None
+
+
+def _store_record(user: str) -> yahoo_tokens.YahooTokenRecord | None:
+    store = _store_settings()
+    if store is None or not user:
+        return None
+    record = yahoo_tokens.load(store.token_dir, yahoo_tokens.current_account_name())
+    if record is None or record.user.casefold() != user.casefold():
+        return None
+    return record
+
+
 def manager() -> TokenManager:
     global _manager
     if _manager is None:
-        _manager = TokenManager(settings())
+        current = settings()
+        record = _store_record(current.user)
+        if record is None:
+            _manager = TokenManager(current)
+        else:
+            merged = current.model_copy(
+                update={
+                    "client_id": record.client_id or current.client_id,
+                    "redirect_uri": record.redirect_uri or current.redirect_uri,
+                    "token_endpoint": record.token_endpoint or current.token_endpoint,
+                }
+            )
+            account = yahoo_tokens.current_account_name()
+            token_dir = _store_settings().token_dir  # type: ignore[union-attr]
+            _manager = TokenManager(
+                merged,
+                stored_refresh_token=record.refresh_token,
+                on_refresh_token=lambda token: yahoo_tokens.update_refresh_token(
+                    token_dir, account, token, time.time()
+                ),
+            )
     return _manager
+
+
+def reload() -> None:
+    """Drop the cached manager so the next login picks up freshly saved tokens."""
+    global _manager
+    _manager = None
 
 
 def reset_for_tests() -> None:

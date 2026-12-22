@@ -13,9 +13,56 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import ASGIApp
 
+from mcp_email_server.config import get_settings
 from mcp_email_server.remote_auth.ipgate import IPGate, OpenAIRanges
 from mcp_email_server.remote_auth.provider import LOGIN_PATH, OwnerOAuthProvider
 from mcp_email_server.remote_auth.settings import RemoteAuthSettings
+from mcp_email_server.remote_auth.yahoo_connect import CALLBACK_PATH, CONNECT_PATH, YahooConnect
+from mcp_email_server.yahoo_oauth import YahooConnectSettings
+
+# Tools that change mail, write files, or run raw protocol commands. Hidden when the
+# deployment grants no mutations, so a prompt-injected model cannot even try them.
+READ_ONLY_HIDDEN_TOOLS = frozenset({
+    "send_email",
+    "forward_email",
+    "save_to_mailbox",
+    "save_draft",
+    "delete_emails",
+    "set_email_flags",
+    "set_email_tags",
+    "mark_emails_as_read",
+    "move_emails",
+    "archive_emails",
+    "create_mailbox",
+    "download_attachment",
+    "email_command",
+})
+
+
+def mutations_granted() -> bool:
+    """True when this deployment allows at least one mail mutation for some account."""
+    settings = get_settings()
+    if settings.mode != "legacy":
+        # Managed policies are enforced per account by the application; keep tools listed.
+        return True
+    for account in settings.emails:
+        allowed = account.allowed_mutations if account.allowed_mutations is not None else settings.allowed_mutations
+        if allowed:
+            return True
+    return False
+
+
+def hide_write_tools(mcp: FastMCP) -> list[str]:
+    """Remove every write-capable tool from the advertised catalog. Returns removed names."""
+    tools = getattr(getattr(mcp, "_tool_manager", None), "_tools", {})
+    removed: list[str] = []
+    for name in sorted(READ_ONLY_HIDDEN_TOOLS):
+        if name in tools:
+            mcp.remove_tool(name)
+            removed.append(name)
+    if removed:
+        logger.info("Read-only mode: hid {} write tools from the catalog", len(removed))
+    return removed
 
 
 def configure_auth(mcp: FastMCP, settings: RemoteAuthSettings) -> OwnerOAuthProvider:
@@ -45,14 +92,40 @@ def configure_auth(mcp: FastMCP, settings: RemoteAuthSettings) -> OwnerOAuthProv
     return provider
 
 
-def build_app(mcp: FastMCP, settings: RemoteAuthSettings, ranges: OpenAIRanges) -> ASGIApp:
-    configure_auth(mcp, settings)
+def configure_yahoo(
+    mcp: FastMCP,
+    settings: RemoteAuthSettings,
+    provider: OwnerOAuthProvider,
+    yahoo_settings: YahooConnectSettings,
+) -> YahooConnect | None:
+    """Register the Yahoo connect routes when enabled."""
+    if not yahoo_settings.enabled:
+        return None
+    connect = YahooConnect(settings, provider, yahoo_settings)
+    mcp.custom_route(CONNECT_PATH, methods=["GET"])(connect.page)
+    mcp.custom_route(CONNECT_PATH, methods=["POST"])(connect.submit)
+    mcp.custom_route(CALLBACK_PATH, methods=["POST"])(connect.callback)
+    logger.info("Yahoo connect page enabled ({})", CONNECT_PATH)
+    return connect
+
+
+def build_app(
+    mcp: FastMCP,
+    settings: RemoteAuthSettings,
+    ranges: OpenAIRanges,
+    yahoo_settings: YahooConnectSettings | None = None,
+) -> ASGIApp:
+    provider = configure_auth(mcp, settings)
+    if yahoo_settings is not None:
+        configure_yahoo(mcp, settings, provider, yahoo_settings)
     return IPGate(mcp.streamable_http_app(), settings, ranges)
 
 
 async def serve(mcp: FastMCP, settings: RemoteAuthSettings, host: str, port: int) -> None:
+    if not mutations_granted():
+        hide_write_tools(mcp)
     ranges = OpenAIRanges(settings.openai_ranges_url)
-    app = build_app(mcp, settings, ranges)
+    app = build_app(mcp, settings, ranges, YahooConnectSettings())  # type: ignore[call-arg]
     config = uvicorn.Config(
         app,
         host=host,

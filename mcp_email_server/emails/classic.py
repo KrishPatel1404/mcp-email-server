@@ -1398,7 +1398,13 @@ async def _imap_login(
         try:
             oauth_token = await xoauth2.manager().access_token()
         except xoauth2.XOAuth2Error as exc:
-            raise ImapAuthenticationError(f"IMAP XOAUTH2 token refresh failed: {exc}") from None
+            # Fork: a rejected grant needs a browser reconnect, not a retry.
+            hint = (
+                "; reconnect Yahoo at /yahoo/connect"
+                if "invalid_grant" in str(exc) or "invalid_client" in str(exc)
+                else ""
+            )
+            raise ImapAuthenticationError(f"IMAP XOAUTH2 token refresh failed: {exc}{hint}") from None
     logged_in = False
     try:
         try:
