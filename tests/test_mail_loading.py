@@ -534,6 +534,30 @@ def test_one_refused_folder_check_is_not_for_good(tmp_path: Path, monkeypatch: p
     run(work)
 
 
+def test_the_slow_folder_check_has_its_own_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    engine = engine_for(big(20), tmp_path, warm_bodies=0)
+    monkeypatch.setattr(engine_module, "SLOW_CHECK_SECONDS", 0.1)
+    quick, one_by_one = engine._list_with_status, engine._read_folders
+
+    async def refused(_imap: Any) -> None:
+        return None
+
+    async def read(imap: Any, lines: Any) -> None:
+        await asyncio.sleep(0.15)
+        await one_by_one(imap, lines or await quick(imap))
+
+    async def work() -> None:
+        monkeypatch.setattr(engine, "_list_with_status", refused)
+        monkeypatch.setattr(engine, "_read_folders", read)
+        with pytest.raises(MailUnavailableError):
+            await engine.refresh(max_age=0)
+        engine.progress.fail("slow", 0)
+        await engine.refresh(max_age=0)  # twice as long after a failure, so it can't get stuck
+        assert len(engine.folders["Inbox"].mails) == 20
+
+    run(work)
+
+
 def test_a_refused_third_connection_is_remembered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     engine = engine_for(big(50), tmp_path)
     tries = 0

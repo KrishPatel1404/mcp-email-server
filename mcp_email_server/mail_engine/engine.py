@@ -53,6 +53,7 @@ FULL_CHECK_SECONDS = 6 * 3600
 SLICE_SECONDS = 30
 QUICK_REPLY = 6.0
 CHECK_SECONDS = 6.0
+SLOW_CHECK_SECONDS = 9.0  # folder by folder, about 0.4 s each
 LIST_STATUS_RETRY_SECONDS = 60.0
 T = TypeVar("T")
 SEARCH_LIMIT = 1000
@@ -188,18 +189,19 @@ class MailEngine:
     async def _folder_check(self, imap: Any) -> None:
         # Normally about half a second. A connection that has gone quiet is replaced instead of waited for.
         # After failures it gets longer each time, in case the mail server is slow and a new connection won't help.
-        lines = None
+        lines, longer = None, 1 + min(self.progress.failures, 6)
         if time.monotonic() >= self._list_status_after:
-            async with asyncio.timeout(CHECK_SECONDS * (1 + min(self.progress.failures, 6))):
+            async with asyncio.timeout(CHECK_SECONDS * longer):
                 lines = await self._list_with_status(imap)
             if lines is None:
                 # One refusal can be a hiccup, and asking folder by folder is much slower, so don't give up for good.
                 self._list_status_after = time.monotonic() + LIST_STATUS_RETRY_SECONDS
                 logger.info("Mail engine: the quick folder check was refused, asking folder by folder for now")
-        await self._read_folders(imap, lines)
+        async with asyncio.timeout(SLOW_CHECK_SECONDS * longer):
+            await self._read_folders(imap, lines)
 
     async def _read_folders(self, imap: Any, lines: list[Any] | None) -> None:
-        if lines is None:  # one round trip per folder, so this has no short time limit
+        if lines is None:  # one round trip per folder
             lines = ok(await imap.list('""', "*"), "listing folders")
         found: dict[str, Folder] = {}
         states: dict[str, dict[str, int]] = {}
