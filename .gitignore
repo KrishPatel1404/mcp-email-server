@@ -161,3 +161,4 @@ credentials.json
 
 # Krish private notes (never commit)
 docs/private/
+.DS_Store

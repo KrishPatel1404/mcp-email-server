@@ -398,13 +398,29 @@ def test_cross_site_origin_rejected_even_with_custom_host(harness: Harness) -> N
     assert response.status_code == 403
 
 
-def test_opaque_null_origin_allowed_when_not_cross_site(harness: Harness) -> None:
-    client = harness.client()
-    response = client.post(CONNECT_PATH, data={"foo": "bar"}, headers={"Origin": "null"})
-    assert response.status_code == 400
-    blocked = client.post(
+def test_null_origin_with_same_origin_fetch_site_accepted(harness: Harness) -> None:
+    # Safari sends Origin: null from a no-referrer page; Sec-Fetch-Site still says same-origin.
+    response = harness.client().post(
         CONNECT_PATH,
         data={"foo": "bar"},
-        headers={"Origin": "null", "Sec-Fetch-Site": "cross-site"},
+        headers={"Origin": "null", "Sec-Fetch-Site": "same-origin"},
     )
-    assert blocked.status_code == 403
+    assert response.status_code == 400
+
+
+def test_null_origin_without_same_origin_fetch_site_rejected(harness: Harness) -> None:
+    client = harness.client()
+    assert client.post(CONNECT_PATH, data={"foo": "bar"}, headers={"Origin": "null"}).status_code == 403
+    assert (
+        client.post(
+            CONNECT_PATH,
+            data={"foo": "bar"},
+            headers={"Origin": "null", "Sec-Fetch-Site": "cross-site"},
+        ).status_code
+        == 403
+    )
+
+
+def test_pages_use_same_origin_referrer_policy(harness: Harness) -> None:
+    response = harness.client().get(CONNECT_PATH)
+    assert response.headers["referrer-policy"] == "same-origin"

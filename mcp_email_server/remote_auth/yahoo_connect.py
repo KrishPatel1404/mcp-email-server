@@ -163,9 +163,9 @@ class YahooConnect:
             return True
         stripped = origin.strip()
         if stripped.casefold() == "null":
-            # Privacy browsers send an opaque origin on same-origin form posts. The
-            # sec-fetch-site check above already refused cross-site ones.
-            return True
+            # Safari sends an opaque origin from no-referrer pages. Only trust it when the
+            # browser itself marks the request same-origin; otherwise treat it as invalid.
+            return site is not None and site.casefold() == "same-origin"
         parsed = urllib.parse.urlparse(stripped)
         origin_host = parsed.netloc.casefold() if parsed.scheme in {"http", "https"} else ""
         public_host = urllib.parse.urlparse(self.settings.base_url).netloc.casefold()
