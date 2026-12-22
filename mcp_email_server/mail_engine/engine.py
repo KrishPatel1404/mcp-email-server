@@ -49,9 +49,9 @@ STRUCTURE_CHUNK = 10
 RECENT = 300
 RECHECK_SECONDS = 600
 FULL_CHECK_SECONDS = 6 * 3600
-# Background work stops this often to look for new mail, and aims for replies this quick so nobody waits behind it.
+# Background work stops this often to look for new mail, and picks batch sizes that come back about this quickly.
 SLICE_SECONDS = 30
-QUICK_REPLY = 2.0
+QUICK_REPLY = 6.0
 SEARCH_LIMIT = 1000
 BODY_CHUNK = 25
 MAX_BODY_TEXT = 30_000
@@ -131,6 +131,7 @@ class MailEngine:
         self._store = MailStore(settings.cache_path)
         self._front = MailConnection(client)
         self._back = MailConnection(client, timeout=60)
+        self._side = MailConnection(client)
         self._sync_lock = asyncio.Lock()
         self._checked = 0.0
         self._wake = asyncio.Event()
@@ -553,6 +554,9 @@ class MailEngine:
         """
         until = None if seconds is None else time.monotonic() + seconds
         worked = await self._fill_text(until)
+        if self._text_left:
+            self._more = True
+            return worked
         waiting = [
             (folder, missing)
             for folder in self._ordered()
@@ -573,7 +577,7 @@ class MailEngine:
             )
             left -= handled
             worked += handled
-        self._more = left > 0 or (until is not None and self._text_left)
+        self._more = left > 0
         return worked
 
     async def _fill_structures(self, folder: Folder, mails: Sequence[Mail]) -> None:
@@ -616,7 +620,7 @@ class MailEngine:
 
         for folder, missing in waiting:
             worked += await self._in_batches(folder, missing, BODY_CHUNK, read, blank, until=until)
-        self._text_left = worked < left
+        self._text_left = until is not None and worked < left
         return worked
 
     def _needs_structure(self, mail: Mail) -> bool:
@@ -762,7 +766,7 @@ class MailEngine:
             searches = [["OR"] * (len(grouped) - 1) + grouped]
 
         # The front connection stays in the inbox. Other folders use the second one, so both can search at once.
-        connection = self._front if folder.role == "inbox" else self._back
+        connection = self._front if folder.role == "inbox" else self._spare
 
         async def work(imap: Any) -> set[int]:
             hits: set[int] = set()
@@ -792,7 +796,12 @@ class MailEngine:
     @property
     def write_connection(self) -> MailConnection:
         """For saving drafts. The front connection stays free for reads."""
-        return self._back
+        return self._spare
+
+    @property
+    def _spare(self) -> MailConnection:
+        """The second connection, or a third while that one is busy loading, so nobody waits behind the loading."""
+        return self._side if self._back.busy else self._back
 
     def wake(self) -> None:
         """Run the background check now."""
@@ -908,3 +917,4 @@ class MailEngine:
     async def aclose(self) -> None:
         await self._front.aclose()
         await self._back.aclose()
+        await self._side.aclose()

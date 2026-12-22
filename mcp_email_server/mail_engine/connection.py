@@ -75,6 +75,10 @@ class MailConnection:
         self._used = 0.0
         self.full = False  # the whole folder is visible, not just the newest messages
 
+    @property
+    def busy(self) -> bool:
+        return self._lock.locked()
+
     async def run(self, work: Callable[[Any], Awaitable[T]], *, folder: str | None = None) -> T:
         """Run ``work`` with ``folder`` open. Retries once when a reused connection turns out dead.
 

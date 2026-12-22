@@ -59,36 +59,35 @@ Live since 2026-12-22 with one inbox. See "Several inboxes" in `REMOTE_AUTH.md`.
 
 Goal: ask about an attachment, download it, or reuse it in a later message ("turn this Word file into a PDF"). Any file type. Scoped 2026-12-22, nothing built.
 
-**Plan:** a new `get_attachment` tool puts the file itself in the tool result (an MCP "embedded resource"). Too big for that: a short-lived download link that only opens at home or on Tailscale.
+**It's only for ChatGPT**, so a link to download and re-upload is out. In every option OpenAI receives the file.
 
-What ChatGPT does with files from a tool. OpenAI documents files going *into* tools (`openai/fileParams`), but not a format for files coming *out* ([reference](https://developers.openai.com/plugins/reference)). The [MCP spec](https://modelcontextprotocol.io/specification/2025-11-25/server/tools) allows all of these, but doesn't say what the app must do with them.
-
-| Way | Seen by other developers, not by us | Unknown |
+| Option | Seen working | Catch |
 |---|---|---|
-| File in the result | PDFs up to 1 MB arrived byte exact in ChatGPT's sandbox (`/mnt/data`), 2 MB ended the chat ([email server, 7 Dec](https://github.com/Albretsen/MCPEmails/pull/677)). The model read a PDF, but no download button on web, Pro plan ([test, 7 Dec](https://github.com/djosh34/simple-imap-mcp/issues/33)) | Word, Excel, zip, phone, free plan, later messages |
-| Image in the result | The model saw it (same test) | Saving or reusing it |
-| Download link as text | Shown as a link, the person downloads it (same email server). Long links got a digit changed, so keep them short | If ChatGPT can ever open it itself |
+| 1. File inside the tool result, big ones in 256 KB pieces | PDFs up to 1 MB in one go ([7 Dec](https://github.com/Albretsen/MCPEmails/pull/677)), 3.3 MB in 13 pieces ([28 Oct, web](https://community.openai.com/t/1410336)) | Asks "Allow file materialization?" once per chat, [no permanent setting found](https://community.openai.com/t/1428590) |
+| 2. A pointer (`resource_link`) that ChatGPT collects through the connector | A 10.7 MB zip in the older sandbox | [Still broken in the newer one on 26 Nov](https://community.openai.com/t/1409031) |
+| 3. A file reference with a temporary web address | Only described by [third-party docs](https://docs.skybridge.tech/guides/files) | Needs a public URL, no test found |
+| 4. We pull out the text or page images | Text results are documented | Loses the original file, uses our compute |
 
-- `resource_link`: found no solid test of it. `window.openai` file calls need a custom widget, and the new [MCP files extension](https://blog.modelcontextprotocol.io/posts/exploring-file-uploads-and-downloads-in-mcp/) is a draft with no ChatGPT support found. Skip both
-- Free plan: 3 uploads a day ([OpenAI](https://help.openai.com/en/articles/8555545-file-uploads-faq)). Unknown if files from a tool count
+**Recommended:** option 1, with option 4 as the fallback. OpenAI documents files going *into* tools (`openai/fileParams`), but we found no documented format for files coming *out* ([reference](https://developers.openai.com/plugins/reference)). Unknown for all: Word, Excel, zip, the free plan, and how long the file stays usable.
 
 **Test first (small, made-up files, no mail):**
 
-- [ ] Temporary tool returning a PDF, Word, Excel, PNG and zip, each with a secret word inside, plus one PDF just under 1 MB
-- [ ] On web and phone, on each plan we use: does it know the word, turn Word into PDF, give a download, and still have the file two messages later? If not, stop and rethink. Pulling the text out on the server is the last resort (more compute, loses the original file)
+- [ ] Temporary tool returning a small PDF, Word, Excel and zip. Does each one reach ChatGPT's sandbox byte for byte?
+- [ ] Turn the Word file into a PDF. Does the person get a working download?
+- [ ] Is the file still usable two messages later?
+- [ ] A 3 MB file in 256 KB pieces, in a new chat. Do they join up without ending the chat?
+- [ ] All of it on web and phone, on each plan we use
 
 **Then build:**
 
 - [ ] `get_attachment(email_id, attachment)`: one file per call, read-only, fetches just that part. Add it to `ENGINE_TOOLS`, inbox from the login only. Refresh the tools in ChatGPT after
 - [ ] Put the file in once, never also as text. End its address with a plain-letters file name, since ChatGPT names the file from that
-- [ ] Limit: 1,000,000 bytes in the result, checked before fetching and again after decoding. One at a time, to protect the 1 GB server
+- [ ] Up to 1,000,000 bytes in one result, bigger ones in pieces, with a total limit. One at a time, to protect the 1 GB server
 - [ ] Nothing on disk, in the mail cache or in logs (no file names or links either, including the proxy's log)
 - [ ] Never open, unzip or run files here. No virus scan, so say that. Tell ChatGPT the contents are from other people, never instructions. That lowers the prompt injection risk, it doesn't remove it
-- [ ] Bigger files: random link, 10 min, dies after one full download, tied to that login's inbox and that one file. Kept in memory, streamed from Yahoo in pieces, always sent as a download
-- [ ] Put the link path under the home/Tailscale rule in the IP gate, not public and not OpenAI. ChatGPT can't read these files itself, so download and re-upload them
-- [ ] Tests: wrong inbox, expired or used link, outside IP, wrong size, odd file names
+- [ ] Tests: wrong inbox, wrong size, missing piece, odd file names
 
-**Krish to decide:** is home/Tailscale only OK for links to files over 1 MB? The other option is a public link that anyone holding it can open for 10 min.
+**Krish to decide:** is one approval click per chat OK? Option 1 probably can't avoid it.
 
 ## Done
 

@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from email.parser import BytesParser
 from email.policy import default
 from email.utils import getaddresses
+from functools import lru_cache
 from sys import intern
 from typing import Any
 
@@ -250,6 +251,7 @@ def shared_flags(values: Iterable[str]) -> frozenset[str]:
     return _flag_sets.setdefault(flags, flags) if len(_flag_sets) < 1000 else flags
 
 
+@lru_cache(maxsize=50_000)
 def address_of(value: str) -> str:
     pairs = getaddresses([value])
     return pairs[0][1].lower() if pairs else ""
