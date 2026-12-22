@@ -71,7 +71,7 @@ ChatGPT custom MCP only supports OAuth (authorization code + PKCE S256) or no au
 
 ## Fork status (2026-12-22)
 
-Live with reads and drafts only, running code from `8cb54cc` with whole-mailbox loading, the mail engine, several inboxes and saved logins on. Yahoo is connected through `/yahoo/connect`. `TODO.md` is the task list: what's done, what's left, in order. Update it when something changes.
+Live with reads and drafts only, running code from `45d361e` with whole-mailbox loading, the mail engine, several inboxes and saved logins on. Yahoo is connected through `/yahoo/connect`. `TODO.md` is the task list: what's done, what's left, in order. Update it when something changes.
 
 The original 4-step plan is done:
 

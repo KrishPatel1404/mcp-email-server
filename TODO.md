@@ -1,8 +1,8 @@
 # TODO
 
-Updated 2026-12-22. Live with reads and drafts, running code from `8cb54cc`. Yahoo sign-in and speed are done.
+Updated 2026-12-22. Live with reads and drafts, running code from `45d361e`. Yahoo sign-in and speed are done.
 
-**Next up:** attachments (section 4). Final checks and security run once, at the very end.
+**Next up:** attachments on the phone and in the other two ChatGPT accounts (section 4). Final checks and security run once, at the very end.
 
 ## 1. Final verification and security testing
 
@@ -86,9 +86,10 @@ Goal: ask about an attachment, download it, or reuse it in a later message ("tur
 
 **Built:** `get_attachment` (`mail_engine/attachments.py`). Any type, up to 26 MB, pieces of 700 KB, one inbox only, nothing on disk or in the logs. 50 of 50 real attachments came through whole, up to 24.2 MB (sizes and checksums only).
 
-- [ ] Real attachment in ChatGPT on the web, one small and one in 700 KB pieces
+- [x] Real attachments in ChatGPT on the web (2026-12-22): 21 KB in one go and 1.7 MB in 3 pieces, both matching
+- [x] Tools refreshed in the first ChatGPT account
 - [ ] Same on the phone
-- [ ] Refresh the tools in each ChatGPT account
+- [ ] Refresh the tools in the other two ChatGPT accounts
 - Not built: sending just the text (option 4), since option 1 works. Files over 26 MB are refused with a clear message
 
 ## Done
