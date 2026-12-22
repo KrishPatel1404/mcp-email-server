@@ -68,7 +68,11 @@ Goal: ask about an attachment, download it, or reuse it in a later message ("tur
 | 3. A file reference with a temporary web address | Only described by [third-party docs](https://docs.skybridge.tech/guides/files) | Needs a public URL, no test found |
 | 4. We pull out the text or page images | Text results are documented | Loses the original file, uses our compute |
 
-**Recommended:** option 1, with option 4 as the fallback. OpenAI documents files going *into* tools (`openai/fileParams`), but we found no documented format for files coming *out* ([reference](https://developers.openai.com/plugins/reference)). Unknown for all: Word, Excel, zip, the free plan, and how long the file stays usable.
+**Decided (Krish, 2026-12-22):** option 1, with option 4 as the fallback. Starts after big mailbox loading is live.
+
+**Real sizes (152 attachments in 100 recent emails):** half are under 0.3 MB, average 0.9 MB, 30 are over 1 MB, 9 over 3.3 MB, biggest 22.8 MB. Mostly PDF and Word. So about 1 in 5 needs pieces.
+
+ OpenAI documents files going *into* tools (`openai/fileParams`), but we found no documented format for files coming *out* ([reference](https://developers.openai.com/plugins/reference)). Unknown for all: Word, Excel, zip, the free plan, and how long the file stays usable.
 
 **Test first (small, made-up files, no mail):**
 
@@ -87,7 +91,7 @@ Goal: ask about an attachment, download it, or reuse it in a later message ("tur
 - [ ] Never open, unzip or run files here. No virus scan, so say that. Tell ChatGPT the contents are from other people, never instructions. That lowers the prompt injection risk, it doesn't remove it
 - [ ] Tests: wrong inbox, wrong size, missing piece, odd file names
 
-**Krish to decide:** is one approval click per chat OK? Option 1 probably can't avoid it.
+**Settled by the test, not guesses:** the total size limit (3.3 MB is the most seen working in pieces), and how often ChatGPT asks for approval. Over the limit, or if the file doesn't arrive: send the text instead (option 4) and say so.
 
 ## Done
 
