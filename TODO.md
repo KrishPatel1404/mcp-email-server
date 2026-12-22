@@ -19,9 +19,9 @@ Baseline (2026-12-22, run locally, about 250 emails): list 5 = 5.4 s, read 1 = 4
 On the server (2026-12-22, inside the container): first list with no index = 31.6 s, first list after a restart = 6.9 s now that the index is kept, repeat list = about 6 s.
 Target (estimate): about 1 s, 1 s and 2 s.
 
-Before, from the phone on mobile data (2026-12-22): list 5 = 10 s, unread this week = 11 s, read 5 = 31 s, latest invoice = 32 s, latest PDF = 35 s and failed.
+Before, from the phone on Wi-Fi, app's own timer (2026-12-22): list 5 = 10 s, unread this week = 11 s, read 5 = 31 s, latest invoice = 32 s, latest PDF = 35 s and failed.
 
-Built as the mail engine (`mail_engine/`, see `REMOTE_AUTH.md`), not deployed yet. In the container, once warm: about 0.4 s for lists, filters, attachments and cached reads, 1 to 2 s for text search.
+Built as the mail engine (`mail_engine/`, see `REMOTE_AUTH.md`), live since 2026-12-22 (`8e03782`). In the container, once warm: about 0.4 s for lists, filters, attachments and cached reads, 1 to 2 s for text search.
 
 - [x] Account name is optional with one account
 - [x] Find out why building the index took 30 s: Yahoo works out attachment info slowly, so it's now done in the background and saved
@@ -30,8 +30,11 @@ Built as the mail engine (`mail_engine/`, see `REMOTE_AUTH.md`), not deployed ye
 - [x] Search inside PDFs through Yahoo, conversations, "needs a reply", people only
 - [x] Draft replies (off until `draft` is allowed on the server)
 - [x] Timing logs
-- [ ] Deploy, reconnect ChatGPT and refresh its tools
-- [ ] Same five phone tests again, timed from the server logs
+- [x] Deploy, reconnect ChatGPT and refresh its tools
+- [x] Same five phone tests again on mobile data. From send to the server's answer in the logs: 3.1 to 3.7 s each, all correct
+- [x] Vague "find me that email about..." for one from yesterday and one from October: 4.2 to 4.4 s
+- [ ] Draft replies are blocked: `MCP_EMAIL_SERVER_ALLOWED_RECIPIENTS` is empty on the server. Set it, restart, reconnect, test
+- [ ] Newer MCP version: ChatGPT tries 2026-07-28 first and falls back, which costs about 0.2 s per call. Needs an MCP SDK update
 
 ## 3. Multi-account
 

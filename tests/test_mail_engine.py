@@ -19,7 +19,8 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.testclient import TestClient
 
-from mcp_email_server.config import EmailServer
+from mcp_email_server.application.mutations import AppendMutationOutcome, RecipientPolicyDeniedError
+from mcp_email_server.config import EmailServer, get_settings
 from mcp_email_server.emails.classic import EmailClient, ImapReconnectRequiredError
 from mcp_email_server.mail_engine import tools as tools_module
 from mcp_email_server.mail_engine.connection import MailUnavailableError
@@ -30,6 +31,7 @@ from mcp_email_server.mail_engine.structure import Nested, body_sections, fetch_
 from mcp_email_server.mail_engine.tools import MailTools, reply_recipients
 from mcp_email_server.remote_auth import server as remote_server
 from mcp_email_server.remote_auth.ipgate import OpenAIRanges
+from mcp_email_server.runtime import get_application_runtime
 from tests import test_remote_auth as auth
 
 ME = "me@example.test"
@@ -695,6 +697,50 @@ def test_draft_reply_is_addressed_and_threaded(
     assert "> Are you free on Friday?" in command.body
     assert result["status"] == "saved in Drafts, not sent"
     assert result["email_id"] == "drafts:9"
+
+
+@pytest.mark.parametrize("allowed", ["*", ""])
+def test_draft_reply_through_the_real_save_path(
+    server: FakeServer, mail: MailTools, monkeypatch: pytest.MonkeyPatch, allowed: str
+) -> None:
+    """Only the network calls are faked. An empty recipient list blocks replies, and no SMTP is needed."""
+    fill(server)
+    for name, value in {
+        "ACCOUNT_NAME": "yahoo",
+        "EMAIL_ADDRESS": "me@example.test",
+        "PASSWORD": "fake",
+        "IMAP_HOST": "imap.example.test",
+        "ALLOWED_MUTATIONS": "draft",
+        "ALLOWED_RECIPIENTS": allowed,
+    }.items():
+        monkeypatch.setenv(f"MCP_EMAIL_SERVER_{name}", value)
+    appended: list[Any] = []
+
+    async def list_mailboxes(_self: Any) -> Any:
+        return [SimpleNamespace(name="Draft", flags=["\\Drafts"])]
+
+    async def append(_self: Any, message: Any, _incoming: Any, mailbox: str, flags: str) -> Any:
+        appended.append((message, mailbox, flags))
+        return AppendMutationOutcome("succeeded", "<new@x>", uid="9", mailbox=mailbox)
+
+    monkeypatch.setattr(EmailClient, "list_mailboxes", list_mailboxes)
+    monkeypatch.setattr(EmailClient, "append_to_mailbox_with_outcome", append)
+    get_settings(reload=True)
+    get_application_runtime.cache_clear()
+    try:
+        if not allowed:
+            with pytest.raises(RecipientPolicyDeniedError):
+                run(lambda: mail.draft_reply("1", "Yes!"))
+            assert appended == []
+            return
+        result = run(lambda: mail.draft_reply("1", "Yes!"))
+    finally:
+        get_application_runtime.cache_clear()
+    message, mailbox, flags = appended[0]
+    assert (mailbox, flags) == ("Draft", r"(\Draft)")
+    assert message["To"] == "sarah@example.test"
+    assert message["In-Reply-To"] == "<lunch@x>"
+    assert result["status"] == "saved in Drafts, not sent"
 
 
 def test_reply_recipients() -> None:
