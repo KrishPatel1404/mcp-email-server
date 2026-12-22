@@ -59,7 +59,10 @@ class MailConnection:
         self._used = 0.0
 
     async def run(self, work: Callable[[Any], Awaitable[T]], *, folder: str | None = None) -> T:
-        """Run read-only ``work`` with ``folder`` open. Retries once when a reused connection turns out dead."""
+        """Run ``work`` with ``folder`` open. Retries once when a reused connection turns out dead.
+
+        ``work`` that changes anything must not raise after it has started the change, or the retry would repeat it.
+        """
         async with self._lock:
             if self._imap is not None and time.monotonic() - self._used > MAX_IDLE_SECONDS:
                 self.drop()

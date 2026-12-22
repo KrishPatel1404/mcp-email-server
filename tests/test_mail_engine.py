@@ -8,6 +8,7 @@ import stat
 import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
+from email import message_from_bytes, policy
 from email.message import EmailMessage
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,10 +20,9 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.testclient import TestClient
 
-from mcp_email_server.application.mutations import AppendMutationOutcome, RecipientPolicyDeniedError
+from mcp_email_server.application.mutations import RecipientPolicyDeniedError
 from mcp_email_server.config import EmailServer, get_settings
 from mcp_email_server.emails.classic import EmailClient, ImapReconnectRequiredError
-from mcp_email_server.mail_engine import tools as tools_module
 from mcp_email_server.mail_engine.connection import MailUnavailableError
 from mcp_email_server.mail_engine.engine import MailEngine, uid_set
 from mcp_email_server.mail_engine.model import Mail, new_text, query_groups, tidy
@@ -31,7 +31,6 @@ from mcp_email_server.mail_engine.structure import Nested, body_sections, fetch_
 from mcp_email_server.mail_engine.tools import MailTools, reply_recipients
 from mcp_email_server.remote_auth import server as remote_server
 from mcp_email_server.remote_auth.ipgate import OpenAIRanges
-from mcp_email_server.runtime import get_application_runtime
 from tests import test_remote_auth as auth
 
 ME = "me@example.test"
@@ -113,6 +112,7 @@ class FakeServer:
         self.inside: dict[int, str] = {}  # text only the server can see, inside an attachment
         self.down = False
         self.hang_up_next = False
+        self.append_reply = "OK"
         self.clock = datetime(2026, 12, 1, tzinfo=UTC).timestamp()
 
     def add(self, raw: bytes, folder: str = "Inbox", flags: str = "", at: datetime | None = None) -> int:
@@ -149,6 +149,7 @@ class FakeImap:
             execute=self._list_status,
             state="AUTH",
             transport=None,
+            capability=self._capability,
         )
 
     def _record(self, command: str) -> None:
@@ -173,6 +174,17 @@ class FakeImap:
         self._record("EXAMINE")
         self.folder = mailbox.strip('"')
         return aioimaplib.Response("OK", [])
+
+    async def _capability(self) -> None:
+        self._record("CAPABILITY")
+
+    async def append(self, message: bytes, mailbox: str, flags: str) -> Any:
+        self.server.commands.append("APPEND")
+        if self.server.append_reply != "NO":
+            self.server.add(message, mailbox.strip('"'), flags.strip("()"))
+        if self.server.append_reply == "lost":
+            raise aioimaplib.Abort("gone")
+        return aioimaplib.Response(self.server.append_reply, [b"[APPENDUID 7 1] done"])
 
     async def select(self, mailbox: str) -> Any:
         raise AssertionError("the engine must never open a folder for writing")
@@ -676,71 +688,91 @@ def test_overview(server: FakeServer, mail: MailTools) -> None:
 # Drafts
 
 
-def test_draft_reply_is_addressed_and_threaded(
-    server: FakeServer, mail: MailTools, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    fill(server)
-    saved: list[Any] = []
-
-    async def execute(command: Any) -> Any:
-        saved.append(command)
-        return SimpleNamespace(status="succeeded", uid="9", mailbox="Draft")
-
-    runtime = SimpleNamespace(mutations=SimpleNamespace(save_draft=SimpleNamespace(execute=execute)))
-    monkeypatch.setattr(tools_module, "get_application_runtime", lambda: runtime)
-    result = run(lambda: mail.draft_reply("1", "Yes!"))
-    command = saved[0]
-    assert command.recipients == ("sarah@example.test",)
-    assert command.subject == "Re: Lunch on Friday?"
-    assert command.in_reply_to == command.references == "<lunch@x>"
-    assert command.body.startswith("Yes!\n\nOn ")
-    assert "> Are you free on Friday?" in command.body
-    assert result["status"] == "saved in Drafts, not sent"
-    assert result["email_id"] == "drafts:9"
-
-
-@pytest.mark.parametrize("allowed", ["*", ""])
-def test_draft_reply_through_the_real_save_path(
-    server: FakeServer, mail: MailTools, monkeypatch: pytest.MonkeyPatch, allowed: str
-) -> None:
-    """Only the network calls are faked. An empty recipient list blocks replies, and no SMTP is needed."""
-    fill(server)
+@pytest.fixture
+def drafting(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    """The real settings and permission checks, for an account with no SMTP."""
     for name, value in {
         "ACCOUNT_NAME": "yahoo",
         "EMAIL_ADDRESS": "me@example.test",
         "PASSWORD": "fake",
         "IMAP_HOST": "imap.example.test",
         "ALLOWED_MUTATIONS": "draft",
-        "ALLOWED_RECIPIENTS": allowed,
+        "ALLOWED_RECIPIENTS": "*",
     }.items():
         monkeypatch.setenv(f"MCP_EMAIL_SERVER_{name}", value)
-    appended: list[Any] = []
-
-    async def list_mailboxes(_self: Any) -> Any:
-        return [SimpleNamespace(name="Draft", flags=["\\Drafts"])]
-
-    async def append(_self: Any, message: Any, _incoming: Any, mailbox: str, flags: str) -> Any:
-        appended.append((message, mailbox, flags))
-        return AppendMutationOutcome("succeeded", "<new@x>", uid="9", mailbox=mailbox)
-
-    monkeypatch.setattr(EmailClient, "list_mailboxes", list_mailboxes)
-    monkeypatch.setattr(EmailClient, "append_to_mailbox_with_outcome", append)
     get_settings(reload=True)
-    get_application_runtime.cache_clear()
-    try:
-        if not allowed:
-            with pytest.raises(RecipientPolicyDeniedError):
-                run(lambda: mail.draft_reply("1", "Yes!"))
-            assert appended == []
-            return
-        result = run(lambda: mail.draft_reply("1", "Yes!"))
-    finally:
-        get_application_runtime.cache_clear()
-    message, mailbox, flags = appended[0]
-    assert (mailbox, flags) == ("Draft", r"(\Draft)")
+    return monkeypatch
+
+
+def test_draft_reply(server: FakeServer, mail: MailTools, drafting: pytest.MonkeyPatch) -> None:
+    fill(server)
+
+    async def work() -> Any:
+        await mail.list_emails_metadata()
+        await mail.engine()._fill()
+        server.commands.clear()
+        result = await mail.draft_reply("1", "Yes!")
+        used = list(server.commands)
+        return result, used, await mail.list_emails_metadata(mailbox="drafts")
+
+    result, used, drafts = run(work)
+    assert used == ["CAPABILITY", "APPEND"]  # no new connection, no folder opened
+    raw, _, flags = server.folders["Draft"][1]
+    message = message_from_bytes(raw, policy=policy.default)
+    assert flags == "\\Draft"
     assert message["To"] == "sarah@example.test"
-    assert message["In-Reply-To"] == "<lunch@x>"
+    assert message["Subject"] == "Re: Lunch on Friday?"
+    assert message["In-Reply-To"] == message["References"] == "<lunch@x>"
+    body = message.get_body()
+    assert body is not None
+    text = body.get_content()
+    assert text.startswith("Yes!")
+    assert "> Are you free on Friday?" in text
     assert result["status"] == "saved in Drafts, not sent"
+    assert result["email_id"] == "drafts:1"
+    assert subjects(drafts) == ["Re: Lunch on Friday?"]
+
+
+@pytest.mark.parametrize(
+    ("setting", "error"),
+    [("ALLOWED_RECIPIENTS", RecipientPolicyDeniedError), ("ALLOWED_MUTATIONS", PermissionError)],
+)
+def test_draft_needs_permission(
+    server: FakeServer, mail: MailTools, drafting: pytest.MonkeyPatch, setting: str, error: type[Exception]
+) -> None:
+    fill(server)
+    drafting.setenv(f"MCP_EMAIL_SERVER_{setting}", "")
+    get_settings(reload=True)
+    with pytest.raises(error):
+        run(lambda: mail.draft_reply("1", "Yes!"))
+    assert "APPEND" not in server.commands
+
+
+@pytest.mark.parametrize(
+    ("trouble", "status", "saved"),
+    [
+        ("dead connection", "saved in Drafts, not sent", 1),
+        ("lost", "unknown, check Drafts before trying again", 1),
+        ("NO", "not saved: failed", 0),
+    ],
+)
+def test_draft_is_never_saved_twice(
+    server: FakeServer, mail: MailTools, drafting: pytest.MonkeyPatch, trouble: str, status: str, saved: int
+) -> None:
+    fill(server)
+
+    async def work() -> Any:
+        await mail.list_emails_metadata()
+        await mail.engine()._fill()
+        if trouble == "dead connection":
+            server.hang_up_next = True
+        else:
+            server.append_reply = trouble
+        return await mail.save_draft("Hi", "Hello", recipients=["sarah@example.test"])
+
+    assert run(work)["status"] == status
+    assert len(server.folders["Draft"]) == saved
+    assert server.commands.count("APPEND") == 1
 
 
 def test_reply_recipients() -> None:

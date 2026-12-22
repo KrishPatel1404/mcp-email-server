@@ -45,7 +45,7 @@ The AnyCap section in AGENTS.md is for the upstream maintainer. It isn't used he
 | `remote_auth/yahoo_connect.py` | `/yahoo/connect` page: password, Yahoo link, paste the redirect URL, IMAP check, save |
 | `yahoo_oauth.py` | `MCP_YAHOO_*` settings, PKCE, redirect parsing, code exchange, mail-only scope check |
 | `yahoo_tokens.py` | One token file per account (`<token dir>/<account>.json`, 0600) |
-| `mail_engine/` | Warm index and the tools ChatGPT sees (`MCP_MAIL_ENGINE_*`, opt-in). `connection.py` reused connections, `engine.py` sync and reading, `search.py` filters, `structure.py` MIME parts, `store.py` disk cache, `tools.py` tools |
+| `mail_engine/` | Warm index and the tools ChatGPT sees (`MCP_MAIL_ENGINE_*`, opt-in). `connection.py` reused connections, `drafts.py` saving drafts, `engine.py` sync and reading, `search.py` filters, `structure.py` MIME parts, `store.py` disk cache, `tools.py` tools |
 | `xoauth2.py` | `MCP_XOAUTH2_*` settings, access token cache and refresh. One global manager, so one Yahoo account for now |
 
 Hooks into upstream files: `cli.py` (`--remote-auth`) and `emails/classic.py` (`_imap_login`).

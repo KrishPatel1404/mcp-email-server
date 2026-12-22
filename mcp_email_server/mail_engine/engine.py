@@ -483,6 +483,15 @@ class MailEngine:
         mails = [mail for folder in folders for mail in folder.mails.values()]
         return [mail for mail in mails if sender_allowed(mail.sender, allowed)] if allowed else mails
 
+    @property
+    def write_connection(self) -> MailConnection:
+        """For saving drafts. The front connection stays free for reads."""
+        return self._back
+
+    def expect_changes(self) -> None:
+        """Look for changes on the next call, whatever the age of the last check."""
+        self._checked = 0.0
+
     def resolve_folders(self, wanted: str | None, *, searching: bool) -> list[Folder]:
         """``None`` means the inbox when browsing, and everywhere except spam and trash when searching."""
         name = ROLE_WORDS.get((wanted or "").strip().casefold(), (wanted or "").strip().casefold())

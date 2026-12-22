@@ -23,11 +23,11 @@ from mcp_email_server.application.mutations import SaveDraftCommand
 from mcp_email_server.config import EmailSettings, get_settings
 from mcp_email_server.emails.classic import ClassicEmailHandler, EmailClient
 from mcp_email_server.mail_engine.connection import ImapStats, MailUnavailableError, stats
+from mcp_email_server.mail_engine.drafts import draft_service
 from mcp_email_server.mail_engine.engine import SEARCHABLE_BODY_BYTES, MailEngine
 from mcp_email_server.mail_engine.model import Mail, address_of, new_text
 from mcp_email_server.mail_engine.search import Order, SearchRequest, search
 from mcp_email_server.mail_engine.settings import MailEngineSettings
-from mcp_email_server.runtime import get_application_runtime
 
 INSTRUCTIONS = (
     "The user's own mailbox. Go straight to list_emails_metadata: one call can search and filter everything, and "
@@ -378,7 +378,10 @@ class MailTools:
             )  # fmt: skip
 
     async def _save(self, engine: MailEngine, out: dict[str, Any], command: SaveDraftCommand) -> dict[str, Any]:
-        outcome = await get_application_runtime().mutations.save_draft.execute(command)
+        try:
+            outcome = await draft_service(engine).execute(command)
+        finally:
+            engine.expect_changes()
         out["status"] = "saved in Drafts, not sent" if outcome.status == "succeeded" else f"not saved: {outcome.status}"
         if outcome.status == "unknown":
             out["status"] = "unknown, check Drafts before trying again"
