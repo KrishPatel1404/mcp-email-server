@@ -161,12 +161,17 @@ class YahooConnect:
         origin = request.headers.get("origin")
         if origin is None:
             return True
-        parsed = urllib.parse.urlparse(origin.strip())
+        stripped = origin.strip()
+        if stripped.casefold() == "null":
+            # Privacy browsers send an opaque origin on same-origin form posts. The
+            # sec-fetch-site check above already refused cross-site ones.
+            return True
+        parsed = urllib.parse.urlparse(stripped)
         origin_host = parsed.netloc.casefold() if parsed.scheme in {"http", "https"} else ""
         public_host = urllib.parse.urlparse(self.settings.base_url).netloc.casefold()
         request_host = request.headers.get("host", "").casefold()
         if not origin_host or (origin_host != public_host and origin_host != request_host):
-            logger.info("Yahoo connect: rejected POST (origin host {})", (origin_host or "invalid")[:64])
+            logger.info("Yahoo connect: rejected POST (origin {})", (origin_host or stripped[:40])[:64])
             return False
         return True
 

@@ -396,3 +396,15 @@ def test_cross_site_origin_rejected_even_with_custom_host(harness: Harness) -> N
         headers={"Origin": "https://evil.example.test", "Host": "192.168.1.230:9557"},
     )
     assert response.status_code == 403
+
+
+def test_opaque_null_origin_allowed_when_not_cross_site(harness: Harness) -> None:
+    client = harness.client()
+    response = client.post(CONNECT_PATH, data={"foo": "bar"}, headers={"Origin": "null"})
+    assert response.status_code == 400
+    blocked = client.post(
+        CONNECT_PATH,
+        data={"foo": "bar"},
+        headers={"Origin": "null", "Sec-Fetch-Site": "cross-site"},
+    )
+    assert blocked.status_code == 403
