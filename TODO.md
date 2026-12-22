@@ -2,7 +2,7 @@
 
 Updated 2026-12-22. Live with reads and drafts, running code from `8f78e1e`. Yahoo sign-in and speed are done.
 
-**Next up:** Krish uses it and says what's missing. Final checks and security run once, at the very end.
+**Next up:** turn on several inboxes (section 3). Final checks and security run once, at the very end.
 
 ## 1. Final verification and security testing
 
@@ -43,14 +43,17 @@ Built as the mail engine (`mail_engine/`, see `REMOTE_AUTH.md`), live since 2026
 
 One hosted server handles different accounts for different ChatGPT connections.
 
-Parked until Krish says go (2026-12-22).
+Built 2026-12-22, off until `MCP_YAHOO_MULTI_ACCOUNT=1` is set on the server. See "Several inboxes" in `REMOTE_AUTH.md`.
 
-- [x] Decide who the accounts are for: all Krish's own. One ChatGPT user links to one Yahoo inbox, chosen once when connecting. After that every call goes straight to that inbox, with no listing or picking accounts
-- [ ] Each connection logs in to one account
-- [ ] Limit every tool and resource to that account
-- [ ] Per-account XOAUTH2 settings and token manager (token files are already per account)
-- [ ] Profile tool so ChatGPT can label connections
-- [ ] Test that one connection can't reach another account
+- [x] Decide who the accounts are for: all Krish's own. One ChatGPT user links to one Yahoo inbox, chosen once when connecting
+- [x] Pick the inbox when signing in. It stays with that login through renewals
+- [x] Every tool is locked to that inbox, and tools that could list accounts are gone
+- [x] Own Yahoo sign-in per inbox, added from `/yahoo/connect` without a restart
+- [x] ChatGPT logins survive a restart (`MCP_REMOTE_LOGINS_PATH`, hashed)
+- [x] Tests that one login can't reach another inbox
+- [ ] Deploy and turn it on
+- [ ] Connect a second inbox and a second ChatGPT account, check both
+- [ ] Measure memory and speed with two inboxes
 
 ## Done
 

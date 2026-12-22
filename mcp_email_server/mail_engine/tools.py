@@ -6,7 +6,7 @@ import asyncio
 import re
 import time
 from collections import Counter
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import datetime
 from email.utils import getaddresses
@@ -40,6 +40,9 @@ REPLACED_TOOLS = (
     "list_emails_metadata", "get_emails_content", "list_mailboxes", "save_draft",
     "list_email_tags", "list_allowed_recipients", "list_allowed_senders",
 )  # fmt: skip
+ENGINE_TOOLS = frozenset({
+    "list_emails_metadata", "get_emails_content", "get_email_thread", "list_mailboxes", "save_draft", "draft_reply",
+})  # fmt: skip
 _READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=True)
 _DRAFT = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
 MAX_READ = 50
@@ -66,18 +69,37 @@ class MailTools:
     def __init__(self, settings: MailEngineSettings) -> None:
         self.settings = settings
         self._engines: dict[str, MailEngine] = {}
+        self._bound: Callable[[], str] | None = None
+        self._changed = asyncio.Event()
+
+    def bind(self, inbox: Callable[[], str]) -> None:
+        """Take the account from ``inbox()`` on every call, instead of from what the client asks for."""
+        self._bound = inbox
+
+    def _check_bound(self, name: str, asked: str | None, names: list[str]) -> str:
+        if name not in names:
+            raise PermissionError("That inbox is no longer connected")
+        address = next((a.email_address for a in get_settings().emails if a.account_name == name), "")
+        if asked is not None and asked.strip().casefold() not in {name.casefold(), address.casefold()}:
+            raise PermissionError("This connection only has its own inbox. Leave account_name out.")
+        return name
 
     def account_names(self) -> list[str]:
         return [account.account_name for account in get_settings().emails]
 
     def engine(self, account_name: str | None = None) -> MailEngine:
         names = self.account_names()
+        if self._bound is not None:
+            return self._engine(self._check_bound(self._bound(), account_name, names))
         if account_name is None and len(names) != 1:
             raise ValueError(f"Say which account: {', '.join(names)}" if names else "No email account is set up")
         # With one account there is nothing to get wrong, so a guessed name still works.
         name = names[0] if len(names) == 1 else str(account_name)
         if name not in names:
             raise ValueError(f"No account called '{account_name}'. Accounts: {', '.join(names)}")
+        return self._engine(name)
+
+    def _engine(self, name: str) -> MailEngine:
         if name not in self._engines:
             account = resolve_local_account(name).account
 
@@ -100,9 +122,10 @@ class MailTools:
         used = ImapStats()
         token = stats.set(used)
         out: dict[str, Any] = {}
-        status = "ok"
+        status, name = "ok", "none"
         try:
             engine = self.engine(account_name)
+            name = engine.account
             try:
                 await engine.refresh(max_age=5.0)
             except MailUnavailableError:
@@ -118,8 +141,8 @@ class MailTools:
             stats.reset(token)
             rows = len(out.get("emails", ()))
             logger.info(
-                "tool={} status={} total={:.2f}s imap={:.2f}s commands={} connects={} emails={}",
-                tool, status, time.perf_counter() - started, used.seconds, used.commands, used.connects, rows,
+                "tool={} account={} status={} total={:.2f}s imap={:.2f}s commands={} connects={} emails={}",
+                tool, name, status, time.perf_counter() - started, used.seconds, used.commands, used.connects, rows,
             )  # fmt: skip
 
     def _when(self, mail: Mail) -> str:
@@ -302,6 +325,7 @@ class MailTools:
             inbox = engine.visible(engine.resolve_folders("inbox", searching=False))
             recent = [mail for mail in inbox if mail.received > time.time() - 30 * 86400]
             senders = Counter(address_of(mail.sender) for mail in recent)
+            out["inbox_address"] = min(engine.own_addresses, default="")
             out["now"] = datetime.now(self.settings.tz).isoformat(timespec="minutes")
             out["folders"] = [
                 {"name": folder.label, "total": len(folder.mails) + folder.skipped,
@@ -405,10 +429,24 @@ class MailTools:
         mcp._mcp_server.instructions = INSTRUCTIONS
 
     async def run_forever(self) -> None:
-        """Keep every account's index warm."""
+        """Keep every account's index warm, including accounts connected while running."""
+        started: set[str] = set()
         async with asyncio.TaskGroup() as group:
-            for name in self.account_names():
-                group.create_task(self.engine(name).run_forever())
+            while True:
+                self._changed.clear()
+                for name in self.account_names():
+                    engine = self._engine(name)
+                    if name in started:
+                        engine.wake()  # it may be waiting for a reconnect
+                    else:
+                        started.add(name)
+                        group.create_task(engine.run_forever())
+                await self._changed.wait()
+
+    def accounts_changed(self) -> None:
+        """An inbox was connected or reconnected."""
+        get_settings(reload=True)
+        self._changed.set()
 
     async def aclose(self) -> None:
         for engine in self._engines.values():

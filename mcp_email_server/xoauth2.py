@@ -27,7 +27,7 @@ from loguru import logger
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from mcp_email_server import yahoo_oauth, yahoo_tokens
+from mcp_email_server import yahoo_accounts, yahoo_oauth, yahoo_tokens
 
 YAHOO_TOKEN_ENDPOINT = "https://api.login.yahoo.com/oauth2/get_token"  # noqa: S105
 MAX_TOKEN_RESPONSE_BYTES = 64 * 1024
@@ -292,6 +292,7 @@ class TokenManager:
 
 
 _manager: TokenManager | None = None
+_managers: dict[str, TokenManager] = {}  # by address, only with several inboxes
 _settings: XOAuth2Settings | None = None
 
 
@@ -304,7 +305,10 @@ def settings() -> XOAuth2Settings:
 
 def applies_to(user_name: str) -> bool:
     current = settings()
-    return current.enabled and bool(current.user) and user_name.casefold() == current.user.casefold()
+    if not current.enabled or not current.user:
+        return False
+    # With several inboxes every account is a Yahoo one, so none may ever fall back to a password login.
+    return yahoo_accounts.enabled() or user_name.casefold() == current.user.casefold()
 
 
 def _store_settings() -> yahoo_oauth.YahooConnectSettings | None:
@@ -315,40 +319,49 @@ def _store_settings() -> yahoo_oauth.YahooConnectSettings | None:
     return current if current.enabled else None
 
 
-def _store_record(user: str) -> yahoo_tokens.YahooTokenRecord | None:
+def _store_record(user: str, account: str) -> yahoo_tokens.YahooTokenRecord | None:
     store = _store_settings()
     if store is None or not user:
         return None
-    record = yahoo_tokens.load(store.token_dir, yahoo_tokens.current_account_name())
+    record = yahoo_tokens.load(store.token_dir, account)
     if record is None or record.user.casefold() != user.casefold():
         return None
     return record
 
 
-def manager() -> TokenManager:
+def _build(user: str, account: str) -> TokenManager:
+    current = settings()
+    record = _store_record(user, account)
+    if record is None:
+        if user.casefold() != current.user.casefold():
+            # The token in the environment belongs to the first inbox only.
+            raise XOAuth2Error(f"this inbox is not connected; {RECONNECT_HINT}")
+        return TokenManager(current)
+    merged = current.model_copy(
+        update={
+            "client_id": record.client_id or current.client_id,
+            "redirect_uri": record.redirect_uri or current.redirect_uri,
+            "token_endpoint": record.token_endpoint or current.token_endpoint,
+        }
+    )
+    token_dir = _store_settings().token_dir  # type: ignore[union-attr]
+    return TokenManager(
+        merged,
+        stored_refresh_token=record.refresh_token,
+        on_refresh_token=lambda token: yahoo_tokens.update_refresh_token(token_dir, account, token, time.time()),
+    )
+
+
+def manager(user_name: str = "") -> TokenManager:
+    """The token manager for one inbox. Without several inboxes there is only one."""
     global _manager
+    if yahoo_accounts.enabled():
+        user = (user_name or settings().user).casefold()
+        if user not in _managers:
+            _managers[user] = _build(user, yahoo_accounts.account_id(user))
+        return _managers[user]
     if _manager is None:
-        current = settings()
-        record = _store_record(current.user)
-        if record is None:
-            _manager = TokenManager(current)
-        else:
-            merged = current.model_copy(
-                update={
-                    "client_id": record.client_id or current.client_id,
-                    "redirect_uri": record.redirect_uri or current.redirect_uri,
-                    "token_endpoint": record.token_endpoint or current.token_endpoint,
-                }
-            )
-            account = yahoo_tokens.current_account_name()
-            token_dir = _store_settings().token_dir  # type: ignore[union-attr]
-            _manager = TokenManager(
-                merged,
-                stored_refresh_token=record.refresh_token,
-                on_refresh_token=lambda token: yahoo_tokens.update_refresh_token(
-                    token_dir, account, token, time.time()
-                ),
-            )
+        _manager = _build(settings().user, yahoo_tokens.current_account_name())
     return _manager
 
 
@@ -356,9 +369,11 @@ def reload() -> None:
     """Drop the cached manager so the next login picks up freshly saved tokens."""
     global _manager
     _manager = None
+    _managers.clear()
 
 
 def reset_for_tests() -> None:
     global _manager, _settings
     _manager = None
+    _managers.clear()
     _settings = None

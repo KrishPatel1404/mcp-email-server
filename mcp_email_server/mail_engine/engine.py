@@ -488,6 +488,10 @@ class MailEngine:
         """For saving drafts. The front connection stays free for reads."""
         return self._back
 
+    def wake(self) -> None:
+        """Run the background check now."""
+        self._wake.set()
+
     def expect_changes(self) -> None:
         """Look for changes on the next call, whatever the age of the last check."""
         self._checked = 0.0

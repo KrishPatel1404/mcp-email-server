@@ -5,7 +5,8 @@ client authentication and bearer checks. This provider adds:
 
 - one static client (no dynamic registration),
 - a password login page for the owner with a lockout,
-- short-lived opaque access tokens and rotating refresh tokens kept in memory.
+- short-lived opaque access tokens and rotating refresh tokens, stored as hashes in memory and optionally on disk,
+- with several inboxes: a page to pick one, which stays tied to that login.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ from pydantic import AnyUrl
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
+from mcp_email_server.remote_auth.logins import LoginFile, digest
 from mcp_email_server.remote_auth.settings import RemoteAuthSettings
 
 LOGIN_PATH = "/login"
@@ -54,6 +56,7 @@ class PendingLogin:
     client_id: str
     params: AuthorizationParams
     expires_at: float
+    ticket: str = ""  # set once the password was right, needed to pick an inbox
 
 
 @dataclass
@@ -75,10 +78,23 @@ def _same(a: str, b: str) -> bool:
 
 
 class OwnerOAuthProvider:
-    def __init__(self, settings: RemoteAuthSettings, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        settings: RemoteAuthSettings,
+        clock: Callable[[], float] = time.time,
+        *,
+        inboxes: Callable[[], dict[str, str]] | None = None,
+    ) -> None:
+        """``inboxes`` returns ``{account id: address}``. With it, every login belongs to exactly one inbox."""
         self.settings = settings
         self._clock = clock
+        self._inboxes = inboxes
         self.store = TokenStore()
+        self._file: LoginFile | None = None
+        if settings.logins_path:
+            secret = f"{settings.owner_password.get_secret_value()}\n{settings.client_secret.get_secret_value()}"
+            self._file = LoginFile(settings.logins_path, secret)
+            self.store.access, self.store.refresh = self._file.load()
         self.lockout = Lockout()
         self._last_purge = 0.0
         self.client = OAuthClientInformationFull(
@@ -109,27 +125,40 @@ class OwnerOAuthProvider:
     def _is_our_client(self, client_id: str | None) -> bool:
         return client_id is not None and _same(client_id, self.settings.client_id)
 
-    def _issue(self, client_id: str, scopes: list[str]) -> OAuthToken:
+    def _save(self) -> None:
+        if self._file is not None:
+            self._file.save(self.store.access, self.store.refresh)
+
+    def _valid_subject(self, subject: str | None) -> bool:
+        """Logins stop working when their inbox is gone, or when they were made for another setup."""
+        if self._inboxes is None:
+            return subject == OWNER_SUBJECT
+        return subject is not None and subject in self._inboxes()
+
+    def _issue(self, client_id: str, scopes: list[str], subject: str | None) -> OAuthToken:
+        if not self._valid_subject(subject):
+            raise TokenError("invalid_grant", "That inbox is no longer connected")
         now = int(self._now())
         access = secrets.token_urlsafe(32)
         refresh = secrets.token_urlsafe(32)
         resource = self.settings.resource_url
-        self.store.access[access] = AccessToken(
-            token=access,
+        self.store.access[digest(access)] = AccessToken(
+            token="",
             client_id=client_id,
             scopes=scopes,
             expires_at=now + self.settings.access_token_ttl,
             resource=resource,
-            subject=OWNER_SUBJECT,
+            subject=subject,
         )
-        self.store.refresh[refresh] = RefreshToken(
-            token=refresh,
+        self.store.refresh[digest(refresh)] = RefreshToken(
+            token="",
             client_id=client_id,
             scopes=scopes,
             expires_at=now + self.settings.refresh_token_ttl,
             resource=resource,
-            subject=OWNER_SUBJECT,
+            subject=subject,
         )
+        self._save()
         return OAuthToken(
             access_token=access,
             token_type="Bearer",  # noqa: S106
@@ -181,37 +210,41 @@ class OwnerOAuthProvider:
     ) -> OAuthToken:
         if self.store.codes.pop(authorization_code.code, None) is None:
             raise TokenError("invalid_grant", "Authorization code already used or expired")
-        return self._issue(self.settings.client_id, authorization_code.scopes)
+        return self._issue(self.settings.client_id, authorization_code.scopes, authorization_code.subject)
 
     async def load_refresh_token(self, client: OAuthClientInformationFull, refresh_token: str) -> RefreshToken | None:
         self._purge()
-        token = self.store.refresh.get(refresh_token)
+        token = self.store.refresh.get(digest(refresh_token))
         if token is not None and token.expires_at is not None and token.expires_at <= self._now():
             token = None
         if token is None or not self._is_our_client(client.client_id) or token.client_id != client.client_id:
             return None
-        return token
+        if not self._valid_subject(token.subject):
+            return None
+        return token.model_copy(update={"token": refresh_token})
 
     async def exchange_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: RefreshToken, scopes: list[str]
     ) -> OAuthToken:
-        if self.store.refresh.pop(refresh_token.token, None) is None:
+        stored = self.store.refresh.pop(digest(refresh_token.token), None)
+        if stored is None:
             raise TokenError("invalid_grant", "Refresh token already used or expired")
         granted = scopes or refresh_token.scopes
         if not set(granted) <= set(refresh_token.scopes):
             raise TokenError("invalid_scope", "Cannot widen scopes on refresh")
-        return self._issue(self.settings.client_id, granted)
+        return self._issue(self.settings.client_id, granted, stored.subject)
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         self._purge()
-        access = self.store.access.get(token)
+        access = self.store.access.get(digest(token))
         if access is None or (access.expires_at is not None and access.expires_at <= self._now()):
             return None
-        return access
+        return access.model_copy(update={"token": token}) if self._valid_subject(access.subject) else None
 
     async def revoke_token(self, token: AccessToken | RefreshToken) -> None:
-        self.store.access.pop(token.token, None)
-        self.store.refresh.pop(token.token, None)
+        self.store.access.pop(digest(token.token), None)
+        self.store.refresh.pop(digest(token.token), None)
+        self._save()
 
     # ---- owner login page ------------------------------------------------
     def _page(self, body: str, status: int = 200, form_redirect: AnyUrl | None = None) -> HTMLResponse:
@@ -284,6 +317,14 @@ class OwnerOAuthProvider:
             return self._page("<p>Too many wrong passwords. Try again later.</p>", 429)
         form = await request.form()
         login_id = form.get("id")
+        ticket, inbox = form.get("ticket"), form.get("inbox")
+        if (
+            self._inboxes is not None
+            and isinstance(login_id, str)
+            and isinstance(ticket, str)
+            and isinstance(inbox, str)
+        ):
+            return self._picked(login_id, ticket, inbox)
         password = form.get("password")
         if not isinstance(login_id, str) or not isinstance(password, str):
             return self._page("<p>Bad request.</p>", 400)
@@ -305,6 +346,37 @@ class OwnerOAuthProvider:
                 401,
             )
 
+        if self._inboxes is not None:
+            return self._pick_page(login_id, pending)
+        return self._finish(login_id, pending, OWNER_SUBJECT)
+
+    def _pick_page(self, login_id: str, pending: PendingLogin) -> Response:
+        """The password was right. Ask which inbox this ChatGPT account gets."""
+        known = self._inboxes() if self._inboxes is not None else {}
+        pending.ticket = secrets.token_urlsafe(32)
+        buttons = "".join(
+            f"<button type='submit' name='inbox' value='{html.escape(name, quote=True)}'>{html.escape(address)}</button>"
+            for name, address in known.items()
+        )
+        return self._page(
+            "<h1>Pick an inbox</h1>"
+            "<p>This ChatGPT account will only ever see the inbox you pick.</p>"
+            f"<form method='post' action='{LOGIN_PATH}'>"
+            f"<input type='hidden' name='id' value='{html.escape(login_id, quote=True)}'>"
+            f"<input type='hidden' name='ticket' value='{pending.ticket}'>{buttons}</form>"
+            "<p>Not listed? Connect it at <code>/yahoo/connect</code> first, then start again from ChatGPT.</p>",
+            form_redirect=pending.params.redirect_uri,
+        )
+
+    def _picked(self, login_id: str, ticket: str, inbox: str) -> Response:
+        pending = self._pending(login_id)
+        if pending is None:
+            return self._page("<p>This sign-in link has expired. Start again from ChatGPT.</p>", 400)
+        if not pending.ticket or not _same(ticket, pending.ticket) or not self._valid_subject(inbox):
+            return self._page("<p>Bad request.</p>", 400)
+        return self._finish(login_id, pending, inbox)
+
+    def _finish(self, login_id: str, pending: PendingLogin, subject: str) -> Response:
         del self.store.pending[login_id]
         params = pending.params
         code = secrets.token_urlsafe(32)
@@ -317,7 +389,7 @@ class OwnerOAuthProvider:
             redirect_uri=params.redirect_uri,
             redirect_uri_provided_explicitly=params.redirect_uri_provided_explicitly,
             resource=self.settings.resource_url,
-            subject=OWNER_SUBJECT,
+            subject=subject,
         )
         target = construct_redirect_uri(str(params.redirect_uri), code=code, state=params.state)
         return RedirectResponse(target, status_code=303, headers={"Cache-Control": "no-store"})

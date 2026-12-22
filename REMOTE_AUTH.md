@@ -154,3 +154,25 @@ Off by default. With `MCP_MAIL_ENGINE_ENABLED=1` the server keeps one index of t
 - **HTTP:** requests are stateless, because ChatGPT opens a new session for every call.
 - **Connections:** two per account, both kept open.
 - **Timing:** look for `tool=` (time per tool call, and how much of it was IMAP) and `http POST /mcp` in the logs.
+
+## Several inboxes
+
+Off by default. With `MCP_YAHOO_MULTI_ACCOUNT=1` one server holds several Yahoo inboxes, and every ChatGPT login belongs to exactly one of them. Needs `MCP_YAHOO_ENABLED=1` and `MCP_MAIL_ENGINE_ENABLED=1`, otherwise the server refuses to start.
+
+1. **Connect each inbox** at `/yahoo/connect`: type the address, enter the owner password, approve it at Yahoo while signed in as that address. No restart needed. Up to 10.
+2. **Link each ChatGPT account:** add the plugin there, add its redirect URL to `MCP_REMOTE_REDIRECT_URIS` (comma-separated, then restart), sign in with the owner password and pick the inbox.
+
+- **How it's locked:** the inbox comes from the checked login token on every request, never from what ChatGPT sends. Naming another inbox is refused. A login without a connected inbox gets nothing.
+- **What ChatGPT sees:** only the mail engine's tools, without an `account_name` option. Everything that could list accounts is removed.
+- **Where inboxes are kept:** one token file each in `MCP_YAHOO_TOKEN_DIR`. The account from the environment is the first inbox, and the others copy its mail server and permissions. New ones get an opaque id, which is what shows up in logs.
+- **Moving an inbox to another ChatGPT account:** reconnect the plugin and pick again.
+- **Removing one:** delete its token file. Its logins stop working straight away. Restart to stop its background check too.
+- **Owner password:** anyone who has it can pick any inbox, so this is for one owner's accounts, not for sharing with other people.
+
+### Stay logged in across restarts
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MCP_REMOTE_LOGINS_PATH` | empty | File (0600) that keeps ChatGPT's logins. Empty keeps them in memory, so a restart logs out |
+
+It holds hashes, so it can't be used to log in. Changing the owner password or client secret, or deleting the file, logs everyone out at the next restart.

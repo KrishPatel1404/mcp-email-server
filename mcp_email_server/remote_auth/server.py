@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import time
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncIterator, Callable, Collection
 from contextlib import asynccontextmanager
 
 import anyio
 import uvicorn
 from loguru import logger
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import ProviderTokenVerifier
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.fastmcp import FastMCP
@@ -17,9 +18,10 @@ from starlette.requests import Request
 from starlette.responses import Response
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from mcp_email_server import yahoo_accounts
 from mcp_email_server.config import get_settings
 from mcp_email_server.mail_engine.settings import MailEngineSettings
-from mcp_email_server.mail_engine.tools import MailTools
+from mcp_email_server.mail_engine.tools import ENGINE_TOOLS, MailTools
 from mcp_email_server.remote_auth.ipgate import IPGate, OpenAIRanges
 from mcp_email_server.remote_auth.provider import LOGIN_PATH, OwnerOAuthProvider
 from mcp_email_server.remote_auth.settings import RemoteAuthSettings
@@ -76,9 +78,30 @@ def hide_write_tools(mcp: FastMCP, *, keep: Collection[str] = ()) -> list[str]:
     return removed
 
 
+def connected_inbox() -> str:
+    """The inbox this request's login belongs to. Comes from the checked token, never from the request itself."""
+    token = get_access_token()
+    if token is None or not token.subject or token.subject not in yahoo_accounts.inboxes():
+        raise PermissionError("This connection has no inbox. Reconnect the plugin in ChatGPT and pick one.")
+    return token.subject
+
+
+def lock_to_inbox(mcp: FastMCP, tools: MailTools) -> None:
+    """Every login only reaches its own inbox: bind the mail tools to it and drop everything else."""
+    tools.bind(connected_inbox)
+    catalog = mcp._tool_manager._tools
+    for name in [name for name in catalog if name not in ENGINE_TOOLS]:
+        mcp.remove_tool(name)
+    for tool in catalog.values():
+        tool.parameters.get("properties", {}).pop("account_name", None)
+    mcp._resource_manager._resources.clear()
+    mcp._resource_manager._templates.clear()
+    logger.info("Several inboxes: each login is locked to its own ({} connected)", len(yahoo_accounts.inboxes()))
+
+
 def configure_auth(mcp: FastMCP, settings: RemoteAuthSettings) -> OwnerOAuthProvider:
     """Turn on the SDK's built-in OAuth routes with a single-owner provider."""
-    provider = OwnerOAuthProvider(settings)
+    provider = OwnerOAuthProvider(settings, inboxes=yahoo_accounts.inboxes if yahoo_accounts.enabled() else None)
     scopes = settings.scope.split()
     mcp.settings.auth = AuthSettings(
         issuer_url=AnyHttpUrl(settings.base_url),
@@ -108,11 +131,12 @@ def configure_yahoo(
     settings: RemoteAuthSettings,
     provider: OwnerOAuthProvider,
     yahoo_settings: YahooConnectSettings,
+    on_connected: Callable[[], None] | None = None,
 ) -> YahooConnect | None:
     """Register the Yahoo connect routes when enabled."""
     if not yahoo_settings.enabled:
         return None
-    connect = YahooConnect(settings, provider, yahoo_settings)
+    connect = YahooConnect(settings, provider, yahoo_settings, on_connected=on_connected)
     mcp.custom_route(CONNECT_PATH, methods=["GET"])(connect.page)
     mcp.custom_route(CONNECT_PATH, methods=["POST"])(connect.submit)
     mcp.custom_route(CALLBACK_PATH, methods=["POST"])(connect.callback)
@@ -125,10 +149,11 @@ def build_app(
     settings: RemoteAuthSettings,
     ranges: OpenAIRanges,
     yahoo_settings: YahooConnectSettings | None = None,
+    on_connected: Callable[[], None] | None = None,
 ) -> ASGIApp:
     provider = configure_auth(mcp, settings)
     if yahoo_settings is not None:
-        configure_yahoo(mcp, settings, provider, yahoo_settings)
+        configure_yahoo(mcp, settings, provider, yahoo_settings, on_connected)
     return IPGate(mcp.streamable_http_app(), settings, ranges)
 
 
@@ -185,8 +210,13 @@ async def serve(mcp: FastMCP, settings: RemoteAuthSettings, host: str, port: int
     elif granted == {"draft"}:
         hide_write_tools(mcp, keep={"save_draft"})
     mail_tools = configure_mail_engine(mcp, MailEngineSettings(), granted)
+    if yahoo_accounts.enabled():
+        if mail_tools is None:
+            raise ValueError("MCP_YAHOO_MULTI_ACCOUNT needs MCP_MAIL_ENGINE_ENABLED=1")
+        lock_to_inbox(mcp, mail_tools)
     ranges = OpenAIRanges(settings.openai_ranges_url)
-    app = build_app(mcp, settings, ranges, YahooConnectSettings())  # type: ignore[call-arg]
+    on_connected = mail_tools.accounts_changed if mail_tools else None
+    app = build_app(mcp, settings, ranges, YahooConnectSettings(), on_connected)
     config = uvicorn.Config(
         RequestTimer(app) if mail_tools else app,
         host=host,

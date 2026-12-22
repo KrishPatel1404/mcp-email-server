@@ -713,6 +713,10 @@ class Settings(BaseSettings):
         else:
             self.emails.insert(0, env_email)
             logger.info(f"Added email account '{env_email.account_name}' from environment variables")
+        # Fork: more Yahoo inboxes (mcp_email_server/yahoo_accounts.py). Does nothing unless switched on.
+        from mcp_email_server import yahoo_accounts
+
+        yahoo_accounts.add_to(self.emails)
 
     def _pending_keyring_sentinels(self) -> list[tuple[str, str, EmailServer | ProviderSettings]]:
         pending: list[tuple[str, str, EmailServer | ProviderSettings]] = []

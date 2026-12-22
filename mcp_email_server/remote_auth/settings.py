@@ -46,6 +46,7 @@ class RemoteAuthSettings(BaseSettings):
     refresh_token_ttl: int = Field(default=30 * 86_400, ge=3_600)
     auth_code_ttl: int = Field(default=300, ge=30, le=600)
     login_ttl: int = Field(default=600, ge=60, le=3_600)
+    logins_path: str = Field(default="", description="File that keeps ChatGPT logged in across restarts (hashed).")
     lockout_attempts: int = Field(default=5, ge=1)
     lockout_seconds: int = Field(default=900, ge=60)
 

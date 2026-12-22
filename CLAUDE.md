@@ -17,7 +17,7 @@ This is Krish's **fork** of `Wh1isper/mcp-email-server` (`origin` = `KrishPatel1
 | E2E (GreenMail container) | `make test-e2e` |
 | Docs build | `make docs-test` |
 | Local container | `make container-check` |
-| Fork tests only (about 1 s) | `uv run pytest tests/test_remote_auth.py tests/test_xoauth2.py tests/test_yahoo_oauth.py tests/test_yahoo_connect.py tests/test_read_only_catalog.py tests/test_mail_engine.py -q --no-cov` |
+| Fork tests only (about 1 s) | `uv run pytest tests/test_remote_auth.py tests/test_xoauth2.py tests/test_yahoo_oauth.py tests/test_yahoo_connect.py tests/test_read_only_catalog.py tests/test_mail_engine.py tests/test_multi_account.py -q --no-cov` |
 | Run HTTP server | `uv run mcp-email-server streamable-http --host 127.0.0.1 --port 9557` (endpoint `/mcp`) |
 
 **Hooks:** this clone uses `git config core.hooksPath .githooks` for the fork's secret-blocking hook. `pre-commit install` (part of `make install`) refuses to install while that is set, so run `uv run pre-commit run -a` yourself (or `make check`) before committing.
@@ -40,15 +40,17 @@ The AnyCap section in AGENTS.md is for the upstream maintainer. It isn't used he
 |---|---|
 | `remote_auth/settings.py` | `MCP_REMOTE_*` env settings and validation |
 | `remote_auth/ipgate.py` | IP gate. A new route must be added to `OPENAI_PATHS` or `LOGIN_PATHS`, or it returns 404 |
-| `remote_auth/provider.py` | OAuth provider, `/login` page, shared password check and lockout, in-memory tokens. Token subject is always `owner` |
+| `remote_auth/provider.py` | OAuth provider, `/login` page, shared password check and lockout, in-memory tokens. Token subject is `owner`, or the inbox id with several inboxes |
 | `remote_auth/server.py` | Wires it all together (`serve`), and hides 13 write tools when no mutations are granted (`READ_ONLY_HIDDEN_TOOLS`) |
+| `remote_auth/logins.py` | Optional file that keeps ChatGPT's logins across restarts, as hashes (`MCP_REMOTE_LOGINS_PATH`) |
+| `yahoo_accounts.py` | Several inboxes (`MCP_YAHOO_MULTI_ACCOUNT`, opt-in): the list of inboxes, and adding them to the runtime settings. `lock_to_inbox` in `remote_auth/server.py` ties each login to one |
 | `remote_auth/yahoo_connect.py` | `/yahoo/connect` page: password, Yahoo link, paste the redirect URL, IMAP check, save |
 | `yahoo_oauth.py` | `MCP_YAHOO_*` settings, PKCE, redirect parsing, code exchange, mail-only scope check |
 | `yahoo_tokens.py` | One token file per account (`<token dir>/<account>.json`, 0600) |
 | `mail_engine/` | Warm index and the tools ChatGPT sees (`MCP_MAIL_ENGINE_*`, opt-in). `connection.py` reused connections, `drafts.py` saving drafts, `engine.py` sync and reading, `search.py` filters, `structure.py` MIME parts, `store.py` disk cache, `tools.py` tools |
-| `xoauth2.py` | `MCP_XOAUTH2_*` settings, access token cache and refresh. One global manager, so one Yahoo account for now |
+| `xoauth2.py` | `MCP_XOAUTH2_*` settings, access token cache and refresh. One manager per inbox |
 
-Hooks into upstream files: `cli.py` (`--remote-auth`) and `emails/classic.py` (`_imap_login`).
+Hooks into upstream files: `cli.py` (`--remote-auth`), `emails/classic.py` (`_imap_login`) and `config.py` (`_inject_env_account`).
 
 If upstream adds a write tool, add it to `READ_ONLY_HIDDEN_TOOLS`. The current test only checks that listed names exist, not that new write tools are listed.
 
@@ -96,10 +98,11 @@ Tokens and the client secret are secrets: never in logs, errors, tests or git.
 - **Dynamic client registration off.** There is one static client ID + secret from env, entered in ChatGPT's Advanced OAuth settings. `/register` must not exist.
 - **Redirect URI allowlist:** only the ChatGPT redirect URL shown on the plugin form (`https://chatgpt.com/connector_platform_oauth_redirect` or a `https://chatgpt.com/connector/oauth/<id>` one).
 - **Login and connect pages (`/authorize`, `/login`, `/yahoo/connect`, `/yahoo/connect/callback`) only from private ranges** (LAN + Tailscale `100.64.0.0/10`), plus the home public IP as a /32 for hairpin traffic. Set by env.
+- **Several inboxes:** the inbox comes from the login token only, never from tool arguments. No valid inbox means refused, not a fallback. A new tool must be added to `ENGINE_TOOLS` or it is removed.
 - **Lockout:** about 5 wrong passwords -> 15 min lockout. Compare passwords in constant time. The login and connect pages share one lockout.
 - **IP gate on `/mcp` and `/token`:** only OpenAI ranges from `https://openai.com/chatgpt-connectors.json`. Refresh hourly (`MCP_REMOTE_OPENAI_REFRESH_SECONDS`, default 3600). If a refresh fails, keep the last good list and never fail open.
 - **Client IP:** trust `X-Real-IP` / `X-Forwarded-For` only when the direct peer is the configured proxy IP. Otherwise use the socket peer.
-- **Tokens:** short access tokens (about 1 h) plus refresh tokens, opaque and random, kept in memory (a restart logs out, which is fine). PKCE S256 required. Check the `resource` / audience.
+- **Tokens:** short access tokens (about 1 h) plus refresh tokens, opaque and random, kept in memory, or on disk as hashes only when `MCP_REMOTE_LOGINS_PATH` is set (Krish's decision 2026-12-22). PKCE S256 required. Check the `resource` / audience.
 - `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server` stay public. ChatGPT needs them, and they hold no secrets.
 - The new behaviour is **opt-in via env/flags**, so stdio and default upstream behaviour stay unchanged.
 - Yahoo runs with drafts only in deployment (`MCP_EMAIL_SERVER_ALLOWED_MUTATIONS=draft`, Krish's decision 2026-12-22). Sending, deleting, moving and flag changes stay off.

@@ -20,7 +20,7 @@ import time
 import urllib.parse
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 import aioimaplib
@@ -29,7 +29,7 @@ from loguru import logger
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
-from mcp_email_server import xoauth2, yahoo_oauth, yahoo_tokens
+from mcp_email_server import xoauth2, yahoo_accounts, yahoo_oauth, yahoo_tokens
 from mcp_email_server.config import get_settings
 from mcp_email_server.remote_auth.provider import SECURITY_HEADERS, OwnerOAuthProvider
 from mcp_email_server.remote_auth.settings import RemoteAuthSettings
@@ -85,6 +85,14 @@ def resolve_target() -> YahooTarget | None:
     return None
 
 
+def inbox_target(address: str) -> YahooTarget | None:
+    """With several inboxes: the target for any address, on the same mail server as the first inbox."""
+    first = resolve_target()
+    if first is None:
+        return None
+    return replace(first, account_name=yahoo_accounts.account_id(address), user=address)
+
+
 async def verify_imap(target: YahooTarget, access_token: str) -> bool:
     """Prove the token really belongs to the configured mailbox with one XOAUTH2 login."""
     imap_class = aioimaplib.IMAP4_SSL if target.use_ssl else aioimaplib.IMAP4
@@ -129,6 +137,7 @@ class YahooConnect:
         fetch: yahoo_oauth.Fetch = yahoo_oauth._post,
         verify: Callable[[YahooTarget, str], Awaitable[bool]] = verify_imap,
         targets: Callable[[], YahooTarget | None] = resolve_target,
+        on_connected: Callable[[], None] | None = None,
     ) -> None:
         self.settings = settings
         self.provider = provider
@@ -137,6 +146,7 @@ class YahooConnect:
         self._fetch = fetch
         self._verify = verify
         self._targets = targets
+        self._on_connected = on_connected
         self._flows: dict[str, ConnectFlow] = {}
 
     def _now(self) -> float:
@@ -177,9 +187,15 @@ class YahooConnect:
 
     # ---- pages -----------------------------------------------------------
     def _password_page(self) -> HTMLResponse:
+        address_field = (
+            "<label for='address'>Yahoo address to add or reconnect</label>"
+            "<input id='address' name='address' type='email' autocomplete='off' required>"
+            if self.yahoo.multi_account
+            else ""
+        )
         return _page(
             "<h1>Connect Yahoo</h1>"
-            f"<form method='post' action='{CONNECT_PATH}'>"
+            f"<form method='post' action='{CONNECT_PATH}'>{address_field}"
             "<label for='password'>Owner password</label>"
             "<input id='password' name='password' type='password' autocomplete='current-password' required autofocus>"
             "<button type='submit'>Continue</button></form>"
@@ -192,7 +208,7 @@ class YahooConnect:
             "<h1>Connect Yahoo</h1>"
             f"<p>Mailbox: <strong>{html.escape(flow.target.user)}</strong></p>"
             f"<p>1. <a href='{escaped_url}' target='_blank' rel='noreferrer noopener'>Sign in to Yahoo</a> "
-            "and approve access.</p>"
+            "with that address and approve access.</p>"
             "<p>2. The browser then lands on a <code>http://127.0.0.1/?code=...</code> page that does not load. "
             "Copy the full URL from the address bar and paste it here.</p>"
             f"<form method='post' action='{CALLBACK_PATH}'>"
@@ -213,6 +229,18 @@ class YahooConnect:
             return self._connect_page(flow_id, flow)
         return self._password_page()
 
+    def _target_for(self, address: object) -> YahooTarget | None:
+        """The mailbox to connect: the typed address with several inboxes, otherwise the configured one."""
+        if not self.yahoo.multi_account:
+            return self._targets()
+        cleaned = yahoo_accounts.clean_address(address) if isinstance(address, str) else None
+        if cleaned is None:
+            raise ValueError("That is not an email address.")
+        known = yahoo_accounts.inboxes()
+        if cleaned not in known.values() and len(known) >= yahoo_accounts.MAX_INBOXES:
+            raise ValueError(f"This server already has {yahoo_accounts.MAX_INBOXES} inboxes.")
+        return inbox_target(cleaned)
+
     async def submit(self, request: Request) -> Response:
         self._purge()
         if not self._same_origin_post(request):
@@ -231,7 +259,10 @@ class YahooConnect:
                 f"<p>Wrong password.</p><p><a href='{CONNECT_PATH}'>Try again</a></p>",
                 401,
             )
-        target = self._targets()
+        try:
+            target = self._target_for(form.get("address"))
+        except ValueError as exc:
+            return _denied(str(exc))
         if target is None:
             return _denied("No XOAUTH2 account is configured on the server.", 503)
         self._purge()
@@ -296,6 +327,8 @@ class YahooConnect:
             logger.error("Yahoo connect: could not store tokens for account {} ({})", flow.target.account_name, exc)
             return _denied("Could not save the tokens on the server.", 500)
         xoauth2.reload()
+        if self._on_connected is not None:
+            self._on_connected()
         connected = datetime.fromtimestamp(record.connected_at, tz=UTC).strftime("%Y-%m-%d %H:%M UTC")
         logger.info(
             "Yahoo connect: account {} connected (scope {})",

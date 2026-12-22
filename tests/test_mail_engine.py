@@ -6,7 +6,7 @@ import asyncio
 import re
 import stat
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import UTC, datetime
 from email import message_from_bytes, policy
 from email.message import EmailMessage
@@ -21,7 +21,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from starlette.testclient import TestClient
 
 from mcp_email_server.application.mutations import RecipientPolicyDeniedError
-from mcp_email_server.config import EmailServer, get_settings
+from mcp_email_server.config import EmailServer, clear_settings_cache, get_settings
 from mcp_email_server.emails.classic import EmailClient, ImapReconnectRequiredError
 from mcp_email_server.mail_engine.connection import MailUnavailableError
 from mcp_email_server.mail_engine.engine import MailEngine, uid_set
@@ -689,7 +689,7 @@ def test_overview(server: FakeServer, mail: MailTools) -> None:
 
 
 @pytest.fixture
-def drafting(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+def drafting(monkeypatch: pytest.MonkeyPatch) -> Iterator[pytest.MonkeyPatch]:
     """The real settings and permission checks, for an account with no SMTP."""
     for name, value in {
         "ACCOUNT_NAME": "yahoo",
@@ -701,7 +701,8 @@ def drafting(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
     }.items():
         monkeypatch.setenv(f"MCP_EMAIL_SERVER_{name}", value)
     get_settings(reload=True)
-    return monkeypatch
+    yield monkeypatch
+    clear_settings_cache()
 
 
 def test_draft_reply(server: FakeServer, mail: MailTools, drafting: pytest.MonkeyPatch) -> None:
@@ -849,7 +850,7 @@ def test_logs_hold_no_mail_content(server: FakeServer, mail: MailTools) -> None:
     finally:
         logger.remove(sink)
     text = "".join(lines)
-    assert "tool=list_emails_metadata status=ok" in text
+    assert "tool=list_emails_metadata account=yahoo status=ok" in text
     assert not re.search(r"secretword|sarah|lunch|@", text, re.IGNORECASE)
 
 

@@ -1400,7 +1400,7 @@ async def _imap_login(
     oauth_token: str | None = None
     if xoauth2.applies_to(user_name):
         try:
-            oauth_token = await xoauth2.manager().access_token()
+            oauth_token = await xoauth2.manager(user_name).access_token()
         except xoauth2.XOAuth2Error as exc:
             # Fork: a rejected grant needs a browser reconnect, not a retry.
             if xoauth2.needs_reconnect(exc):
@@ -1426,7 +1426,7 @@ async def _imap_login(
         raise ImapAuthenticationError(f"IMAP login failed ({status})")
     finally:
         if oauth_token is not None and not logged_in:
-            xoauth2.manager().invalidate()
+            xoauth2.manager(user_name).invalidate()
 
 
 def _smtp_utf8_mail_options(smtp: aiosmtplib.SMTP) -> list[str]:

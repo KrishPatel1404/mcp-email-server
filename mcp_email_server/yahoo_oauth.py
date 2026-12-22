@@ -42,6 +42,7 @@ class YahooConnectSettings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="MCP_YAHOO_", extra="ignore", hide_input_in_errors=True)
 
     enabled: bool = False
+    multi_account: bool = False
     client_id: str = ""
     redirect_uri: str = "http://127.0.0.1"
     scope: str = DEFAULT_SCOPE
