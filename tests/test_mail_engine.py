@@ -580,7 +580,8 @@ def test_index_survives_a_restart_without_bodies_on_disk(server: FakeServer, mai
     assert not [c for c in server.commands if "BODYSTRUCTURE" in c or "HEADER" in c]
 
 
-def test_dead_connection_is_reopened_once(server: FakeServer, mail: MailTools) -> None:
+def test_dead_connection_is_reopened_once(server: FakeServer, mail: MailTools, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mail._attachments, "expect", lambda *_: None)  # counted elsewhere
     fill(server)
 
     async def work() -> Any:
@@ -658,7 +659,8 @@ def test_background_loop_builds_the_index_and_survives_an_outage(server: FakeSer
 # Reading
 
 
-def test_batch_read_is_one_fetch(server: FakeServer, mail: MailTools) -> None:
+def test_batch_read_is_one_fetch(server: FakeServer, mail: MailTools, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(mail._attachments, "expect", lambda *_: None)  # counted elsewhere
     fill(server)
 
     async def work() -> tuple[Any, list[str]]:

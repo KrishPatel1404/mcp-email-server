@@ -197,7 +197,7 @@ def test_asking_for_another_inbox_by_name_is_refused(site: Site, asked: str, too
     arguments = {
         "get_emails_content": {"email_ids": ["1"]},
         "get_email_thread": {"email_id": "1"},
-        "get_attachment": {"email_id": "1"},
+        "get_attachment": {"email_ids": ["1"]},
         "save_draft": {"subject": "Hi", "body": "Hi"},
         "draft_reply": {"email_id": "1", "body": "Hi"},
     }.get(tool, {})

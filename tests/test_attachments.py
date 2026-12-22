@@ -33,7 +33,7 @@ async def fetch(mail: MailTools, email_id: str = "1", attachment: str | None = N
     """Collect a file the way ChatGPT has to."""
     content, offset, results = b"", 0, []
     while True:
-        result = await mail.get_attachment(email_id, attachment, offset)
+        result = await mail.get_attachment([email_id], attachment, offset)
         assert not result.isError, result.content
         facts, attached = result.content
         results.append((facts.text, attached.resource))  # type: ignore[union-attr]
@@ -85,7 +85,7 @@ def test_pieces_in_any_order_and_at_once(server: FakeServer, mail: MailTools) ->
     server.add(build("Sam <sam@example.test>", "Here", files=(("scan.pdf", "application/pdf", file),)))
 
     async def work() -> list[bytes]:
-        results = await asyncio.gather(*(mail.get_attachment("1", None, n * PIECE_BYTES) for n in (2, 0, 1)))
+        results = await asyncio.gather(*(mail.get_attachment(["1"], None, n * PIECE_BYTES) for n in (2, 0, 1)))
         return [base64.b64decode(r.content[1].resource.blob) for r in results]  # type: ignore[union-attr]
 
     third, first, second = run(work)
@@ -121,13 +121,13 @@ def test_picking_one(server: FakeServer, mail: MailTools) -> None:
         assert (await fetch(mail, attachment="B.PDF"))[0] == b"two"
         assert (await fetch(mail, attachment="docx"))[0] == b"three"
         assert (await fetch(mail, attachment="2"))[0] == b"two"
-        for unclear in (None, "pdf", "nope", "9", "0"):
-            answer = said(await mail.get_attachment("1", unclear))
+        for unclear in ("pdf", "nope", "9", "0"):
+            answer = said(await mail.get_attachment(["1"], unclear))
             assert "1. a.pdf" in answer and "3. c2.docx" in answer
-        assert "no attachments" in said(await mail.get_attachment("2"))
+        assert "no attachments" in said(await mail.get_attachment(["2"]))
         with pytest.raises(ValueError, match="No email"):
-            await mail.get_attachment("77")
-        assert "offset must be below" in said(await mail.get_attachment("1", "a.pdf", 5000))
+            await mail.get_attachment(["77"])
+        assert "offset must be below" in said(await mail.get_attachment(["1"], "a.pdf", 5000))
 
     run(work)
 
@@ -137,7 +137,7 @@ def test_too_big_is_refused_before_fetching(
 ) -> None:
     monkeypatch.setattr(attachments, "MAX_FILE_BYTES", 1000)
     server.add(build("Sam <sam@example.test>", "Here", files=(("a.zip", "application/zip", noise(5000)),)))
-    assert "too big" in said(run(lambda: mail.get_attachment("1")))
+    assert "too big" in said(run(lambda: mail.get_attachment(["1"])))
     assert not any("BODY.PEEK[2]" in command for command in server.commands)
 
 
@@ -151,14 +151,14 @@ def test_half_a_file_is_an_error(server: FakeServer, mail: MailTools, monkeypatc
 
     monkeypatch.setattr(base.FakeImap, "_section", staticmethod(cut))
     with pytest.raises(MailUnavailableError, match="only part"):
-        run(lambda: mail.get_attachment("1"))
+        run(lambda: mail.get_attachment(["1"]))
 
 
 def test_a_blocked_sender_stays_blocked(server: FakeServer, mail: MailTools, allowed: list[str]) -> None:
     server.add(build("Sam <sam@example.test>", "Here", files=(("a.zip", "application/zip", b"x"),)))
     allowed.append("someone@else.test")
     with pytest.raises(ValueError, match="No email"):
-        run(lambda: mail.get_attachment("1"))
+        run(lambda: mail.get_attachment(["1"]))
 
 
 def test_nothing_is_logged_or_kept(server: FakeServer, mail: MailTools, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -173,6 +173,7 @@ def test_nothing_is_logged_or_kept(server: FakeServer, mail: MailTools, monkeypa
         await fetch(mail, attachment="private-name.pdf")
         await fetch(mail, attachment="other.pdf")
         assert len(mail._attachments._downloads) == 1
+        assert all(task.done() for task in mail._attachments._tasks)
         await asyncio.sleep(1.1)
         assert not mail._attachments._downloads
 
@@ -182,6 +183,84 @@ def test_nothing_is_logged_or_kept(server: FakeServer, mail: MailTools, monkeypa
         logger.remove(sink)
     assert any("tool=get_attachment" in line for line in lines)
     assert not any("private-name" in line or "sam@" in line for line in lines)
+
+
+def test_several_files_in_one_call(server: FakeServer, mail: MailTools) -> None:
+    for number in range(4):
+        server.add(build("Pay <pay@example.test>", f"Payslip {number}", files=(("Pay.pdf", "application/pdf", noise(20_000 + number)),)))  # fmt: skip
+    server.add(build("Sam <sam@example.test>", "Two", files=(("a.pdf", "application/pdf", b"a"), ("b.pdf", "application/pdf", b"b"))))  # fmt: skip
+    server.add(build("Sam <sam@example.test>", "Mixed", files=(("big.zip", "application/zip", noise(900_000)), ("s.pdf", "application/pdf", b"s"))))  # fmt: skip
+    server.add(build("Sam <sam@example.test>", "No files"))
+
+    def files(result: Any) -> dict[str, bytes]:
+        assert not result.isError
+        found = [block.resource for block in result.content if block.type == "resource"]
+        return {str(r.uri).rpartition("/")[2]: base64.b64decode(r.blob) for r in found}
+
+    async def work() -> None:
+        pay = files(await mail.get_attachment(["1", "2", "3", "4"]))
+        assert pay == {f"{n + 1}_Pay.pdf": noise(20_000 + n) for n in range(4)}
+        assert len([command for command in server.commands if "BODY.PEEK[2]<" in command]) == 1
+        assert files(await mail.get_attachment(["5"])) == {"1_a.pdf": b"a", "2_b.pdf": b"b"}
+        assert "1. big.zip" in said(await mail.get_attachment(["6"]))  # too much together, so it has to choose
+        both = await mail.get_attachment(["1", "7"])
+        assert list(files(both)) == ["Pay.pdf"]
+        assert "'No files' has no attachments" in both.content[-1].text  # type: ignore[union-attr]
+        assert "only works with one" in said(await mail.get_attachment(["1", "2"], None, 5))
+
+    run(work)
+
+
+def test_together_they_stay_under_the_limit(server: FakeServer, mail: MailTools) -> None:
+    for number in range(3):
+        server.add(build("Sam <sam@example.test>", f"Scan {number}", files=((f"{number}.pdf", "application/pdf", noise(300_000 + number)),)))  # fmt: skip
+    result = run(lambda: mail.get_attachment(["1", "2", "3"]))
+    blobs = [block.resource.blob for block in result.content if block.type == "resource"]
+    assert len(blobs) == 2 and sum(map(len, blobs)) < 1_000_000
+    assert "2.pdf from 'Scan 2'" in result.content[-1].text
+
+
+def test_the_rest_is_fetched_ahead(server: FakeServer, mail: MailTools) -> None:
+    file = noise(3_000_000)
+    server.add(build("Sam <sam@example.test>", "Here", files=(("scan.pdf", "application/pdf", file),)))
+
+    async def work() -> None:
+        await mail.get_attachment(["1"])
+        await asyncio.gather(*mail._attachments._tasks)
+        before = len([c for c in server.commands if "BODY.PEEK[2]<" in c])
+        content, _ = await fetch(mail)
+        assert content == file
+        assert len([c for c in server.commands if "BODY.PEEK[2]<" in c]) == before
+
+    run(work)
+
+
+def test_a_file_just_found_is_ready_when_asked_for(server: FakeServer, mail: MailTools) -> None:
+    server.add(build("Sam <sam@example.test>", "Itinerary", files=(("trip.pdf", "application/pdf", noise(30_000)),)))
+
+    def fetched() -> int:
+        return len([c for c in server.commands if "BODY.PEEK[2]<" in c])
+
+    async def work() -> None:
+        await mail.list_emails_metadata(query="itinerary")
+        await asyncio.gather(*mail._attachments._tasks)
+        assert fetched() == 1
+        await mail.get_emails_content(["1"])
+        assert (await fetch(mail))[0] == noise(30_000)
+        assert fetched() == 1
+
+    run(work)
+
+
+def test_a_long_list_fetches_no_files(server: FakeServer, mail: MailTools) -> None:
+    for number in range(6):
+        server.add(build("Sam <sam@example.test>", f"Trip {number}", files=(("a.pdf", "application/pdf", b"x"),)))
+
+    async def work() -> None:
+        await mail.list_emails_metadata(query="trip")
+        assert not mail._attachments._tasks
+
+    run(work)
 
 
 @pytest.mark.parametrize(

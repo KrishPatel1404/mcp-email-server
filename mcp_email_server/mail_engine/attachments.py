@@ -30,7 +30,10 @@ PIECE_BYTES = 700_000  # about 933,000 as base64. Results near 1 MB have worked 
 MAX_FILE_BYTES = 26 * 1024 * 1024  # Yahoo takes 25 MB at most
 FETCH_BYTES = 1024 * 1024  # per round trip, so other requests get their turn on the connection
 KEEP_SECONDS = 180.0  # between the pieces of one file
-KEEP_FILES = 2
+KEEP_FILES = 12
+KEEP_BYTES = 64 * 1024 * 1024
+AHEAD_BYTES = 4 * PIECE_BYTES  # fetched before they are asked for, once a big file is being read
+EXPECT_FILES = 3
 
 Key = tuple[str, str, int, int, str]
 
@@ -65,6 +68,27 @@ def choose(files: list[Attachment], wanted: str | None) -> Attachment | None:
     return matches[0] if len(matches) == 1 else None
 
 
+def _pick(files: list[Attachment], wanted: str | None) -> list[Attachment]:
+    """The one asked for. Without a choice: all of them, when they are small enough to send together."""
+    item = choose(files, wanted)
+    if item is not None:
+        return [item]
+    if wanted is None or not wanted.strip():
+        return files if sum(file.size for file in files) <= PIECE_BYTES else []
+    return []
+
+
+def _part_of(mail: Mail, item: Attachment) -> Part:
+    part = next((p for p in mail.structure.walk() if p.section == item.section), None) if mail.structure else None
+    if part is None:
+        raise MailUnavailableError("mail server did not describe this attachment")
+    return part
+
+
+def raise_missing() -> None:
+    raise MailUnavailableError("mail server did not send the attachment")
+
+
 def listing(files: list[Attachment]) -> str:
     return "\n".join(
         f"{number}. {item.name or '(no name)'} ({item.kind}, about {max(1, item.size // 1024)} KB)"
@@ -82,7 +106,21 @@ class _Download:
     fetched: int = 0
     done: bool = False
     used: float = 0.0
-    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    wanted: int = 0  # keep going until there is more than this
+    running: bool = False
+    error: Exception | None = None
+    progress: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def check(self) -> None:
+        if len(self.content) > MAX_FILE_BYTES or len(self.raw) > 2 * MAX_FILE_BYTES:
+            raise ValueError("the file is bigger than the mail server said")
+        if self.done and self.fetched < self.part.size:
+            raise MailUnavailableError("mail server sent only part of the file, try again")
+
+    def moved(self) -> None:
+        """Wake everyone waiting for more."""
+        self.progress.set()
+        self.progress = asyncio.Event()
 
     def add(self, chunk: bytes) -> None:
         self.fetched += len(chunk)
@@ -104,22 +142,39 @@ class _Download:
 
 
 class Attachments:
+    """Files being handed over. One download per file, shared by everyone who asks for it, running ahead of them."""
+
     def __init__(self) -> None:
         self._downloads: OrderedDict[Key, _Download] = OrderedDict()
+        self._tasks: set[asyncio.Task[None]] = set()
 
-    async def get(self, engine: MailEngine, mail: Mail, wanted: str | None, offset: int) -> CallToolResult:
-        known = await engine.ensure_structures([mail], seconds=20)
-        files = mail.files
-        if not known and not files:
-            raise MailUnavailableError("mail server is too slow just now, try again shortly")
-        if not files:
-            return text_result("This email has no attachments.", error=True)
-        item = choose(files, wanted)
-        if item is None:
-            return text_result(f"Pick one of these by its name or number:\n{listing(files)}", error=True)
-        part = next((p for p in mail.structure.walk() if p.section == item.section), None) if mail.structure else None
-        if part is None:
-            raise MailUnavailableError("mail server did not describe this attachment")
+    async def get(self, engine: MailEngine, mails: list[Mail], wanted: str | None, offset: int) -> CallToolResult:
+        """One file or a piece of it, or several small files together."""
+        known = await engine.ensure_structures(mails, seconds=20)
+        chosen: list[tuple[Mail, Attachment, Part]] = []
+        problems: list[str] = []
+        for mail in mails:
+            files = mail.files
+            if not known and mail.structure is None:
+                raise MailUnavailableError("mail server is too slow just now, try again shortly")
+            picked = _pick(files, wanted)
+            if not files:
+                problems.append(f"The email '{mail.subject[:80]}' has no attachments.")
+            elif not picked:
+                problems.append(f"Pick one of these by its name or number:\n{listing(files)}")
+            chosen += [(mail, item, _part_of(mail, item)) for item in picked]
+        if len(chosen) == 1:
+            result = await self._one(engine, *chosen[0], offset)
+        elif not chosen:
+            return text_result("\n".join(problems), error=True)
+        elif offset:
+            return text_result("offset only works with one email and one attachment", error=True)
+        else:
+            result = await self._several(engine, chosen)
+        result.content += [TextContent(type="text", text=problem) for problem in problems]
+        return result
+
+    async def _one(self, engine: MailEngine, mail: Mail, item: Attachment, part: Part, offset: int) -> CallToolResult:
         if max(part.decoded_size, offset) > MAX_FILE_BYTES:
             return text_result("This file is too big to hand over. The user can open it in Yahoo Mail.", error=True)
         content, done = await self._read(engine, mail, part, offset + PIECE_BYTES)
@@ -127,57 +182,146 @@ class Attachments:
             return text_result(f"offset must be below {len(content)}", error=True)
         return _result(mail, item, content, offset, done)
 
-    async def _read(self, engine: MailEngine, mail: Mail, part: Part, until: int) -> tuple[bytearray, bool]:
-        """At least the first ``until`` bytes of the decoded file, plus one more so the last piece is known as such."""
+    async def _several(self, engine: MailEngine, chosen: list[tuple[Mail, Attachment, Part]]) -> CallToolResult:
+        """Whole files only, as many as fit in one result. The rest are named, to be asked for one by one."""
+        room, fitting, left = PIECE_BYTES, [], []
+        for mail, item, part in chosen:
+            if part.decoded_size <= room:
+                room -= part.decoded_size
+                fitting.append((mail, item, part))
+            else:
+                left.append(f"{item.name or '(no name)'} from '{mail.subject[:80]}', about {item.size // 1024} KB")
+        await self._fill_together(engine, [(mail, part) for mail, _, part in fitting])
+        reads = [await self._read(engine, mail, part, PIECE_BYTES) for mail, _, part in fitting]
+        blocks: list[Any] = []
+        for number, ((mail, item, _), (content, done)) in enumerate(zip(fitting, reads, strict=True), 1):
+            blocks += _result(mail, item, content, 0, done, prefix=f"{number}_").content
+        if left:
+            text = "Not included because they are too big to send together. Ask for each one separately:\n"
+            blocks.append(TextContent(type="text", text=text + "\n".join(left)))
+        return CallToolResult(content=blocks, isError=not fitting)
+
+    def expect(self, engine: MailEngine, mails: list[Mail]) -> None:
+        """Start on files that will probably be asked for next, so the user doesn't wait for them later."""
+        if engine.progress.active:
+            return
+        files = [(mail, item) for mail in mails for item in mail.files][:EXPECT_FILES]
+        for mail, item in files:
+            part = _part_of(mail, item)
+            if part.decoded_size <= MAX_FILE_BYTES:
+                self._start(engine, mail, part, 0)
+
+    @staticmethod
+    def _key(engine: MailEngine, mail: Mail, part: Part) -> Key:
         validity = engine.folders[mail.folder].state.get("UIDVALIDITY", 0)
-        key = (engine.account, mail.folder, validity, mail.uid, part.section)
+        return (engine.account, mail.folder, validity, mail.uid, part.section)
+
+    async def _fill_together(self, engine: MailEngine, wanted: list[tuple[Mail, Part]]) -> None:
+        """The same place in several emails of one folder (four payslips) takes one round trip instead of four."""
+        groups: dict[tuple[str, str], list[tuple[Mail, Part]]] = {}
+        for mail, part in wanted:
+            if self._key(engine, mail, part) not in self._downloads and part.size < FETCH_BYTES:
+                groups.setdefault((mail.folder, part.section), []).append((mail, part))
+        for (folder, section), group in groups.items():
+            if len(group) < 2:
+                continue
+            found = await self._fetch(engine, folder, [mail.uid for mail, _ in group], section, 0)
+            for mail, part in group:
+                download = _Download(part)
+                if mail.uid in found:  # otherwise it is tried again by itself
+                    download.add(found[mail.uid])
+                    download.check()
+                    download.used = time.monotonic()
+                    self._downloads[self._key(engine, mail, part)] = download
+
+    def _start(self, engine: MailEngine, mail: Mail, part: Part, until: int) -> _Download:
+        key = self._key(engine, mail, part)
         download = self._downloads.setdefault(key, _Download(part))
         self._downloads.move_to_end(key)
         download.used = time.monotonic()
-        while len(self._downloads) > KEEP_FILES:
+        download.wanted = max(download.wanted, until)
+        while len(self._downloads) > 1 and (
+            len(self._downloads) > KEEP_FILES or sum(len(d.content) for d in self._downloads.values()) > KEEP_BYTES
+        ):
             self._downloads.popitem(last=False)
-        async with download.lock:
-            while not download.done and len(download.content) <= until:
-                chunk = await self._fetch(engine, mail, part.section, download.fetched)
-                download.add(chunk)
-                if len(download.content) > MAX_FILE_BYTES or len(download.raw) > 2 * MAX_FILE_BYTES:
-                    self._downloads.pop(key, None)
-                    raise ValueError("the file is bigger than the mail server said")
-            if download.done and download.fetched < part.size:
-                self._downloads.pop(key, None)
-                raise MailUnavailableError("mail server sent only part of the file, try again")
-        download.used = time.monotonic()
+        if not download.running and not download.done and len(download.content) <= download.wanted:
+            download.running = True
+            task = asyncio.create_task(self._fill(engine, mail, key, download))
+            self._tasks.add(task)  # or it could be thrown away half way
+            task.add_done_callback(self._tasks.discard)
         asyncio.get_running_loop().call_later(KEEP_SECONDS + 1, self._forget_old)
+        return download
+
+    async def _fill(self, engine: MailEngine, mail: Mail, key: Key, download: _Download) -> None:
+        try:
+            while not download.done and len(download.content) <= download.wanted:
+                found = await self._fetch(engine, mail.folder, [mail.uid], download.part.section, download.fetched)
+                if mail.uid not in found:
+                    raise_missing()
+                download.add(found[mail.uid])
+                download.check()
+                download.moved()
+        except Exception as exc:
+            download.error = exc
+            if self._downloads.get(key) is download:
+                del self._downloads[key]
+        finally:
+            download.running = False
+            download.moved()
+
+    async def _read(self, engine: MailEngine, mail: Mail, part: Part, until: int) -> tuple[bytearray, bool]:
+        """More than the first ``until`` bytes of the decoded file, so the last piece is known as such."""
+        download = self._start(engine, mail, part, until)
+        while not download.done and len(download.content) <= until:
+            if download.error:
+                raise download.error
+            if not download.running:
+                download = self._start(engine, mail, part, until)
+            await download.progress.wait()
+        if download.error:
+            raise download.error
+        if not download.done:
+            self._start(engine, mail, part, until + AHEAD_BYTES)
         return download.content, download.done
 
     @staticmethod
-    async def _fetch(engine: MailEngine, mail: Mail, section: str, start: int) -> bytes:
+    async def _fetch(engine: MailEngine, folder: str, uids: list[int], section: str, start: int) -> dict[int, bytes]:
         async def work(imap: Any) -> list[Any]:
             query = f"(UID BODY.PEEK[{section}]<{start}.{FETCH_BYTES}>)"
-            return ok(await imap.uid("fetch", str(mail.uid), query), "reading an attachment")
+            return ok(await imap.uid("fetch", ",".join(map(str, sorted(uids))), query), "reading an attachment")
 
         connection = await engine.spare_connection()
-        for row in fetch_rows(await connection.run(work, folder=mail.folder)):
+        found: dict[int, bytes] = {}
+        for row in fetch_rows(await connection.run(work, folder=folder)):
+            uid = row.get(b"UID")
             for name, value in row.items():
-                if name.startswith(b"BODY[") and isinstance(value, bytes):
-                    return value
-        raise MailUnavailableError("mail server did not send the attachment")
+                if name.startswith(b"BODY[") and isinstance(value, bytes) and isinstance(uid, bytes):
+                    found[int(uid)] = value
+        return found
 
     def _forget_old(self) -> None:
         for key, download in list(self._downloads.items()):
-            if time.monotonic() - download.used >= KEEP_SECONDS and not download.lock.locked():
+            if time.monotonic() - download.used >= KEEP_SECONDS and not download.running:
                 del self._downloads[key]
 
 
-def _result(mail: Mail, item: Attachment, content: bytearray, offset: int, done: bool) -> CallToolResult:
+def _result(
+    mail: Mail, item: Attachment, content: bytearray, offset: int, done: bool, *, prefix: str = ""
+) -> CallToolResult:
     piece = bytes(content[offset : offset + PIECE_BYTES])
     after = offset + len(piece)
     last = done and after >= len(content)
     whole = last and offset == 0
-    name, kind = safe_name(item.name, item.kind), item.kind
+    name, kind = prefix + safe_name(item.name, item.kind), item.kind  # four payslips can share one name
     if kind == "application/octet-stream":
         kind = mimetypes.guess_type(name)[0] or kind
-    facts = [f"file: {item.name or name}", f"sent by: {mail.sender}"]
+    facts = [
+        f"file: {item.name or name}",
+        f"sent by: {mail.sender}",
+        f"email: {mail.subject[:120]}, {mail.when:%Y-%m-%d}",
+    ]
+    if prefix:
+        facts.insert(1, f"saved as: {name}")
     if last:
         facts += [f"size: {len(content)} bytes", f"sha256: {hashlib.sha256(content).hexdigest()}"]
     saved = name
